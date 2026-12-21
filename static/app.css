@@ -1,0 +1,155 @@
+body {
+  margin: 0;
+  font:
+    15px/1.5 system-ui,
+    sans-serif;
+  color: #142339;
+  background: #f2f5fa;
+}
+body.body--dark {
+  color: #eef2ff;
+  background: var(--q-dark-page, #101828);
+}
+main {
+  max-width: 1080px;
+  margin: auto;
+  padding: clamp(14px, 4vw, 36px);
+  overflow-wrap: anywhere;
+}
+small {
+  font-size: 0.76rem;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+  font-weight: 650;
+}
+h1,
+h2,
+p {
+  margin: 0 0 0.65rem;
+}
+h1 {
+  font-size: clamp(2rem, 6vw, 3rem);
+  letter-spacing: -0.05em;
+}
+h2 {
+  font-size: 1.26rem;
+  font-weight: 650;
+  line-height: 1.3;
+}
+section,
+aside {
+  margin: 16px 0;
+  padding: clamp(14px, 3vw, 26px);
+  border: 1px solid #8797aa44;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 14px #102e4c08;
+}
+.body--dark section {
+  background: var(--q-dark, #192438);
+}
+aside {
+  background: #ffead9;
+  color: #803400;
+}
+summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 9px 0;
+}
+.editor {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  align-items: end;
+  gap: 14px;
+  margin: 12px 0;
+}
+input,
+select,
+button {
+  display: block;
+  color: inherit;
+  font: inherit;
+  min-height: 44px;
+  background: transparent;
+  border-radius: 9px;
+  border: 1px solid #8494a588;
+  padding: 8px 12px;
+  width: 100%;
+  margin: 4px 0;
+}
+input[type='checkbox'] {
+  width: 22px;
+  cursor: pointer;
+}
+option {
+  background: white;
+  color: #142339;
+}
+button {
+  color: white;
+  background: var(--q-primary, #2253b7);
+  border: none;
+  cursor: pointer;
+  font-weight: 600;
+  display: inline-block;
+  width: auto;
+  margin-right: 8px;
+}
+button:hover {
+  background: #163d90;
+}
+button:disabled {
+  opacity: 0.55;
+}
+a {
+  display: block;
+  color: inherit;
+  text-underline-offset: 4px;
+  margin: 10px 0;
+}
+article {
+  border-top: 1px solid #8797aa55;
+  margin-top: 18px;
+  padding: 14px 0;
+}
+.qr {
+  background: white;
+  width: fit-content;
+  padding: 14px;
+  border-radius: 12px;
+  max-width: 100%;
+  margin: 16px auto;
+}
+canvas {
+  display: block;
+  max-width: 100%;
+  height: auto !important;
+}
+pre {
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+
+label,
+.editor > * {
+  min-width: 0;
+}
+button {
+  max-width: 100%;
+}
+h1 {
+  line-height: 1.2;
+  margin-top: 0.5rem;
+}
+h3 {
+  font-size: 1.1rem;
+  line-height: 1.45;
+}
+@media (min-width: 840px) {
+  .columns {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 20px;
+  }
+}
