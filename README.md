@@ -1,6 +1,6 @@
 # Tap Cards
 
-Rust WASM migration of [lnbits/boltcards](https://github.com/lnbits/boltcards/tree/49b5bab642f357ba534778526ba710ac89130c8d) for LNbits [dev 19b80723](https://github.com/lnbits/lnbits/commit/19b80723d1bc3a4207b03efc76819c7825fedb83). Use an isolated FakeWallet instance and disposable test data. No Python database import, registry change or release is included.
+Rust WASM migration of [lnbits/boltcards](https://github.com/lnbits/boltcards/tree/49b5bab642f357ba534778526ba710ac89130c8d) for LNbits [dev 1e194543](https://github.com/lnbits/lnbits/commit/1e19454393f2f3b8479ec2decd1e1ff636c20ea8). Use an isolated FakeWallet instance and disposable test data. No Python database import, registry change or release is included.
 
 ## Test card lifecycle
 
