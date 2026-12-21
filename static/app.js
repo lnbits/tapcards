@@ -1,12 +1,11 @@
 'use strict'
 const { h, ref, createApp } = Vue
-const { call, followTheme } = window.portBridge
-const { app, title, fields, customer, notice } = {
+const { call, followTheme, request } = window.portBridge
+const { app, title, fields, notice } = {
   app: 'tapcards',
   title: 'Tap Cards',
   fields:
     'title description wallet:wallet uid k0:password k1:password k2:password limit:number:100 daily:number:500 counter:number:0',
-  customer: '',
   notice:
     'Use synthetic cards only. Leave all keys blank to generate a paused test card, or import personalized test keys.',
 }
@@ -17,9 +16,8 @@ const page = ref({}),
   result = ref(null)
 const view = ref('loading'),
   offset = ref(0)
-let key, timer
+let key, timer, sessionKey, attempt
 const url = (id) => origin + '/ext/' + app + '/p/' + id
-const api = (route) => origin + '/api/v1/ext/' + app + route
 const card = (...children) => h('section', children)
 const note = (text) => h('p', text)
 const detail = (x) => h('pre', JSON.stringify(x, null, 2))
@@ -27,8 +25,6 @@ const qr = (value) =>
   h('div', { class: 'qr' }, [
     h(QrcodeVue.default, { value, size: 228, level: 'M' }),
   ])
-const link = (href, label = href) =>
-  h('a', { href, target: '_blank', rel: 'noreferrer noopener' }, label)
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -66,36 +62,20 @@ function form(spec, submit, handler, initial = {}) {
       const [name, kind = 'text', fallback = ''] = item.split(':')
       const options =
         kind === 'wallet'
-          ? page.value.wallets.map((w) => [w.id, w.name + ' · ' + w.type])
-          : name === 'stage'
-            ? ['todo', 'doing', 'done'].map((t) => [t, t])
-            : name === 'tag'
-              ? (page.value.tags || []).map((t) => [t, t])
-              : null
+          ? page.value.wallets
+              .filter((w) => w.type === 'lightning')
+              .map((w) => [w.id, w.name])
+          : null
       const props = {
         name,
         type: kind,
         autocomplete: 'off',
-        required:
-          kind !== 'checkbox' &&
-          ![
-            'k0',
-            'k1',
-            'k2',
-            'words',
-            'description',
-            'comment',
-            'password',
-            'notes',
-            'assignee',
-            'email',
-            'location',
-            'starts',
-          ].includes(name),
+        required: !['k0', 'k1', 'k2', 'description'].includes(name),
         value: initial[name] ?? fallback,
       }
-      if (kind === 'checkbox') props.checked = initial[name] === true
-      if (kind === 'number') props.min = 0
+      if (kind === 'number') props.min = name === 'counter' ? 0 : 1
+      if (name === 'counter') props.max = 0xffffff
+      if (name === 'sats') props.max = page.value.limit
       const input = options
         ? h(
             'select',
@@ -123,16 +103,15 @@ function form(spec, submit, handler, initial = {}) {
           if (!field.reportValidity()) return
           if (field.name)
             values[field.name] =
-              field.type === 'checkbox'
-                ? field.checked
-                : field.type === 'number'
-                  ? field.valueAsNumber
-                  : field.value
+              field.type === 'number' ? field.valueAsNumber : field.value
         }
         run(async () => {
-          await handler(values)
-          for (const input of node.querySelectorAll('input[type=password]'))
-            input.value = ''
+          try {
+            await handler(values)
+          } finally {
+            for (const input of node.querySelectorAll('input[type=password]'))
+              input.value = ''
+          }
         })
       },
     },
@@ -140,19 +119,26 @@ function form(spec, submit, handler, initial = {}) {
   )
 }
 async function reload() {
-  page.value = await call(
-    view.value === 'owner'
-      ? '/dashboard?offset=' + offset.value
-      : '/view/' + key + '?offset=' + offset.value,
-  )
+  page.value = await call('/dashboard?offset=' + offset.value)
 }
 async function action(data) {
-  const res = await call(
-    view.value === 'owner' ? '/manage' : '/submit/' + key,
-    'POST',
-    data,
-  )
-  result.value = res
+  result.value = null
+  await call('/manage', 'POST', data)
+  await reload()
+}
+async function reconcile(id) {
+  const seen = new Set()
+  let cursor
+  do {
+    if (seen.has(cursor)) throw new Error('Payment history did not advance.')
+    seen.add(cursor)
+    const response = await call('/manage', 'POST', {
+      action: 'reconcile',
+      id,
+      cursor,
+    })
+    cursor = response.cursor
+  } while (cursor)
   await reload()
 }
 
@@ -189,22 +175,39 @@ function entry(e) {
     !e.retired && [
       note(e.limit + ' sats per tap · ' + e.daily + ' sats per UTC day'),
       !e.unprovisioned &&
+        !e.wipePending &&
         button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
       !e.active && [
-        h('details', [
-          h('summary', 'Provision test card'),
+        !e.wipePending &&
+          h('details', [
+            h('summary', 'Provision test card'),
+            note(
+              'Shows private key data for 60 seconds. Keep this screen private. Resume only after the test reader confirms programming.',
+            ),
+            button('Show provisioning data', () => program(e, false)),
+          ]),
+        h('details', { open: e.wipePending }, [
+          h('summary', 'Wipe or retire card'),
           note(
-            'Shows private key data for 60 seconds. Keep this screen private. Resume only after the test reader confirms programming.',
+            'Keep this screen private. Wipe data stays visible for 60 seconds. Once you request a wipe, the card stays paused until you retire it or generate fresh keys.',
           ),
-          button('Show provisioning data', () => program(e, false)),
-        ]),
-        h('details', [
-          h('summary', 'Retire card'),
-          note(
-            'Permanently erases stored keys. Save the wipe payload immediately if you need it.',
-          ),
-          button('Issue wipe data and retire', () => program(e, true)),
-          button('Retire without wipe', () => change('retire')),
+          button('Show wipe data', () => program(e, true)),
+          e.wipePending
+            ? [
+                note(
+                  'Confirm only after your test writer completes the wipe. Both actions permanently erase the current keys.',
+                ),
+                button('Confirm wipe and retire', () => change('retire')),
+                button('Confirm wipe and generate fresh keys', () =>
+                  change('rotate'),
+                ),
+              ]
+            : [
+                note(
+                  'Retiring without a wipe permanently erases the stored keys.',
+                ),
+                button('Retire without wipe', () => change('retire')),
+              ],
         ]),
       ],
       h('details', [
@@ -222,7 +225,7 @@ function entry(e) {
           'maxAmount:number:10',
           'Authorize background spending',
           async ({ maxAmount }) => {
-            const permission = await window.portBridge.request({
+            const permission = await request({
               action: 'permissions.request_background_payment',
               grant: {
                 walletId: e.wallet,
@@ -255,9 +258,17 @@ function record(o) {
     amount > 0 && note(amount + ' sats'),
     o.hit && note('Refund for tap · ' + o.hit),
     o.outgoing && note('Payment hash · ' + o.outgoing),
+    o.status === 'issuing' && [
+      note(
+        'Invoice creation was interrupted. Enter the matching incoming payment hash from this wallet.',
+      ),
+      form('hash', 'Recover invoice', (data) =>
+        action({ action: 'recover', id: o.id, ...data }),
+      ),
+    ],
     o.status === 'reserved' && [
       note('Payment outcome unknown. Do not retry.'),
-      button('Reconcile', () => action({ action: 'reconcile', id: o.id })),
+      button('Reconcile', () => reconcile(o.id)),
     ],
     o.status === 'pending' &&
       button('Check receipt', async () => {
@@ -265,6 +276,67 @@ function record(o) {
         await reload()
       }),
   )
+}
+function exportCsv(name, columns, rows) {
+  return (
+    rows.length > 0 &&
+    button('Export ' + name, () =>
+      request({
+        action: 'ui.download_csv',
+        filename: 'tapcards-' + name + '.csv',
+        columns,
+        rows,
+      }),
+    )
+  )
+}
+function exportsForPage(entries, orders) {
+  const payments = (kind) =>
+    orders
+      .filter((o) => o.kind === kind)
+      .map((o) => [
+        o.id,
+        o.parent,
+        new Date(o.created * 1000).toISOString(),
+        o.status,
+        o.claimedMsat ?? o.msat ?? '',
+        o.hit ?? '',
+        o.counter ?? '',
+      ])
+  const columns = [
+    'ID',
+    'Card',
+    'Created (UTC)',
+    'Status',
+    'Amount (msat)',
+    'Original tap',
+    'Counter',
+  ]
+  return h('details', [
+    h('summary', 'Export this page as CSV'),
+    exportCsv(
+      'cards',
+      [
+        'ID',
+        'Name',
+        'Status',
+        'Counter',
+        'Per tap (sats)',
+        'Daily limit (sats)',
+      ],
+      entries.map((e) => [
+        e.id,
+        e.title,
+        e.retired ? 'Retired' : e.active ? 'Active' : 'Paused',
+        e.counter,
+        e.limit,
+        e.daily,
+      ]),
+    ),
+    exportCsv('withdrawals', columns, payments('withdrawal')),
+    exportCsv('refunds', columns, payments('refund')),
+    exportCsv('top-ups', columns, payments('top-up')),
+  ])
 }
 function owner() {
   const { entries, orders } = page.value
@@ -283,6 +355,7 @@ function owner() {
         offset.value += 100
         return reload()
       }),
+    exportsForPage(entries, orders),
     result.value?.payload &&
       card(
         h('h2', 'Private test programmer data'),
@@ -312,37 +385,47 @@ async function poll() {
   const status = await call('/receipt/' + key)
   page.value = status
   if (status.status === 'pending') timer = setTimeout(() => run(poll), 3000)
+  if (['settled', 'failed'].includes(status.status)) await remember('')
 }
-async function order(values) {
-  result.value = await call('/submit/' + key, 'POST', values)
-  if (result.value.published) {
-    await reload()
-    return
-  }
-  key = result.value.id
+const remember = (value) =>
+  request({ action: 'storage.session.set', key: sessionKey, value })
+async function showReceipt(order) {
+  key = order.id
   view.value = 'receipt'
-  page.value = { status: 'pending' }
+  page.value = order
+  await remember('receipt:' + key)
   await poll()
 }
+async function order(values) {
+  attempt ||= crypto.randomUUID().replaceAll('-', '')
+  await remember(attempt)
+  const invoice = await call('/submit/' + key, 'POST', { ...values, attempt })
+  await showReceipt(invoice)
+}
 function receipt() {
-  const s = page.value,
-    invoice = result.value?.pr
+  const s = page.value
   return card(
     h('h2', s.status || 'Checking payment'),
-    s.status === 'pending' && [
-      invoice &&
-        (invoice.startsWith('https://')
-          ? link(invoice, 'Open checkout')
-          : invoice.startsWith('bitcoin:')
-            ? [qr(invoice), note(invoice)]
-            : [
-                qr(invoice),
-                link('lightning:' + invoice, 'Pay with Lightning'),
-                h('details', [h('summary', 'Invoice'), note(invoice)]),
-              ]),
-      button('Check payment', poll),
-    ],
-
+    s.status === 'issuing' &&
+      note(
+        'Invoice creation is unresolved. Check again or contact the card owner before paying.',
+      ),
+    s.status === 'pending' &&
+      !s.pr &&
+      note(
+        'Waiting for confirmation of the original invoice. Contact the card owner before paying again.',
+      ),
+    (!s.status || s.status === 'pending') &&
+      s.pr && [
+        qr(s.pr),
+        note('Pay with Lightning'),
+        button('Copy invoice', () => Quasar.copyToClipboard(s.pr)),
+        h('details', [
+          h('summary', 'Invoice'),
+          h('code', { class: 'invoice' }, s.pr),
+        ]),
+      ],
+    !['settled', 'failed'].includes(s.status) && button('Check payment', poll),
     s.sats && note(s.sats + ' sats'),
   )
 }
@@ -355,14 +438,16 @@ function customerPage() {
       note(
         'Add sats to the linked Lightning wallet. Spending limits stay in place.',
       ),
-      form('sats:number:10', 'Create invoice', order),
+      form('sats:number:10', 'Create invoice', order, {
+        sats: Math.min(10, p.limit),
+      }),
     ),
   ]
 }
 createApp({
   render: () =>
     h('main', [
-      h('small', 'LNbits · FakeWallet sandbox'),
+      h('small', 'LNbits · Use only with FakeWallet'),
       h('h1', title),
       view.value === 'owner' && note(notice),
       error.value && h('aside', { role: 'alert' }, error.value),
@@ -379,12 +464,34 @@ createApp({
   .mount('#app')
 run(async () => {
   const context = await followTheme()
-  key = context.routeParams?.receipt || context.routeParams?.id
-  if (context.public && context.routeParams?.receipt) {
+  if (!context.public) {
+    page.value = await call('/dashboard')
+    view.value = 'owner'
+    return
+  }
+  key = context.routeParams.id
+  sessionKey = 'topup.' + key
+  const saved = await request({
+    action: 'storage.session.get',
+    key: sessionKey,
+  })
+  if (/^receipt:[a-zA-Z0-9_-]{1,128}$/.test(saved.value)) {
+    key = saved.value.slice(8)
     view.value = 'receipt'
     await poll()
     return
   }
-  page.value = await call(context.public ? '/view/' + key : '/dashboard')
-  view.value = context.public ? 'public' : 'owner'
+  if (/^[0-9a-f]{32}$/.test(saved.value)) {
+    attempt = saved.value
+    const prior = await call('/submit/' + key, 'POST', {
+      attempt,
+      recoverOnly: true,
+    })
+    if (prior.id) {
+      await showReceipt(prior)
+      return
+    }
+  }
+  page.value = await call('/view/' + key)
+  view.value = 'public'
 })

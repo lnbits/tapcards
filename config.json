@@ -164,6 +164,10 @@
     {
       "id": "wallet.invoice_status",
       "description": "Verify incoming payments before recording them."
+    },
+    {
+      "id": "wallet.payments.read",
+      "description": "Verify the direction and sum of Tap Cards payments after a lost response."
     }
   ],
   "wasm": {

@@ -58,8 +58,13 @@ async function visit(path, width, owner, exercise) {
   }
 }
 
-async function management(frame) {
+async function management(frame, width, page) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
+  await frame.getByText('Export this page as CSV').click()
+  await frame.getByRole('button', { name: 'Export cards' }).click()
+  await page.getByText('Download CSV?', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await frame.getByText('Export this page as CSV').click()
   await frame
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
@@ -74,12 +79,46 @@ async function management(frame) {
     .waitFor()
 }
 
-async function customer(frame) {
+async function customer(frame, width, page) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
   await frame.getByLabel('Top up (sats)').fill('10')
+  const submissions = []
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().endsWith('/submit/' + id))
+      submissions.push(req.postDataJSON())
+  })
   await frame.getByRole('button', { name: 'Create invoice' }).click()
   await frame.getByText('Pay with Lightning').waitFor()
   await frame.getByRole('button', { name: 'Check payment' }).click()
+  await frame.locator('canvas').waitFor()
+  const invoice = await frame.locator('code.invoice').textContent()
+  assert.ok(invoice.startsWith('ln'))
+  assert.equal(submissions.length, 1)
+  const { attempt } = submissions[0]
+  assert.match(attempt, /^[0-9a-f]{32}$/)
+  if (width === 390) {
+    // Simulate a lost POST result, with only the attempt surviving reload.
+    await page.evaluate(
+      ({ id, attempt }) =>
+        sessionStorage.setItem(
+          'lnbits.ext.session.tapcards.topup.' + id,
+          attempt,
+        ),
+      { id, attempt },
+    )
+  }
+  await page.reload()
+  await frame.getByText('Pay with Lightning').waitFor()
+  assert.equal(await frame.locator('code.invoice').textContent(), invoice)
+  assert.deepEqual(
+    submissions,
+    width === 390
+      ? [
+          { sats: 10, attempt },
+          { attempt, recoverOnly: true },
+        ]
+      : [{ sats: 10, attempt }],
+  )
 }
 
 try {

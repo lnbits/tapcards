@@ -35,6 +35,16 @@ interface host {
   record invoice-response { payment-hash: string, payment-request: string, checking-id: string }
   record invoice-status-request { payment-hash: string, source-id: string }
   record invoice-status-response { paid: bool, pending: bool, failed: bool, amount-msat: s64 }
+  record list-payments-request {
+    wallet-id: string, limit: option<u32>, cursor: option<string>, %from: option<u32>,
+    to: option<u32>, direction: option<string>, status: option<string>, tag: option<string>
+  }
+  record wallet-payment-summary {
+    payment-hash: string, amount-msat: s64, fee-msat: u64, status: string,
+    timestamp: u32, memo: option<string>, tag: option<string>
+  }
+  record list-payments-response { items: list<wallet-payment-summary>, next-cursor: option<string> }
+  list-payments: func(request: list-payments-request) -> list-payments-response;
   record user-wallet { id: string, name: string, currency: option<string>, wallet-type: string, onchain-network: option<string>, receiving-ready: bool }
   record wallets-request { wallet-type: option<string> }
   record wallets-response { wallets: list<user-wallet> }
@@ -59,11 +69,9 @@ interface utils-lightning {
   record random-secret-and-hash-request { length: u32 }
   record random-secret-and-hash-response { secret: string, hash: string }
   random-secret-and-hash: func(request: random-secret-and-hash-request) -> random-secret-and-hash-response;
-  record invoice-payment-hash-response { payment-hash: string }
-  invoice-payment-hash: func(request: bolt11-request) -> invoice-payment-hash-response;
-  record bolt11-request { bolt11: string }
-  record invoice-amount-msat-response { amount-msat: option<u64> }
-  invoice-amount-msat: func(request: bolt11-request) -> invoice-amount-msat-response;
+  record invoice { bolt11: string }
+  record decoded { valid: bool, payment-hash: option<string>, amount-msat: option<u64>, expiry: option<u64>, expires-at: option<u64>, memo: option<string> }
+  decode-invoice: func(request: invoice) -> decoded;
 }
 world tapcards {
   import host;

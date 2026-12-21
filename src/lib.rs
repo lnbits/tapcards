@@ -104,6 +104,7 @@ fn wallet_list() -> Vec<V> {
 }
 fn owner_view(mut v: V) -> V {
     for k in [
+        "pr",
         "secret",
         "access",
         "clientSecret",
@@ -174,7 +175,7 @@ fn manage(v: V) -> Res {
             Ok(())
         })?)),
         "toggle" => Ok(owner_view(change(E, field(&v, "id")?, |e| {
-            if e["unprovisioned"] == true || e["retired"] == true {
+            if e["unprovisioned"] == true || e["retired"] == true || e["wipePending"] == true {
                 return Err("Provision the card before enabling");
             }
             e["epoch"] = json!(challenge());
@@ -352,12 +353,11 @@ fn provision(v: &V) -> Res {
         row["token"] = V::Null;
         row["epoch"] = json!(challenge());
         row["unprovisioned"] = json!(false);
+        payload["uid"] = row["uid"].clone();
         if wipe {
+            // Recoverable with fresh authorization until the writer confirms success.
             payload["action"] = json!("wipe");
-            row["retired"] = json!(true);
-            for k in ["k0", "k1", "k2"] {
-                row[k] = V::Null;
-            }
+            row["wipePending"] = json!(true);
         }
         put(E, &row, Some(t))?;
         Ok(payload)
@@ -369,7 +369,11 @@ fn admin(v: V) -> Res {
         "authorize" => {
             let token = challenge();
             change(E, key, |row| {
-                if row["active"] != false || row["retired"] == true || !row["k0"].is_string() {
+                if row["active"] != false
+                    || row["retired"] == true
+                    || !row["k0"].is_string()
+                    || (row["wipePending"] == true && v["wipe"] != true)
+                {
                     return Err("Pause a card with a management key first");
                 }
                 row["token"] = json!(token);
@@ -380,7 +384,25 @@ fn admin(v: V) -> Res {
             Ok(json!({"token":token}))
         }
         "provision" => provision(&v),
-        "reconcile" => reconcile(key),
+        "reconcile" => reconcile(key, &v),
+        "recover" => {
+            bind_incoming(key, field(&v, "hash")?)?;
+            receipt(json!({"id":key}))
+        }
+        "rotate" => Ok(owner_view(change(E, key, |row| {
+            if row["active"] != false || row["wipePending"] != true || row["retired"] == true {
+                return Err("Confirm a pending wipe first");
+            }
+            for k in ["k0", "k1", "k2"] {
+                row[k] = json!(new_key());
+            }
+            row["epoch"] = json!(challenge());
+            row["counter"] = json!(0);
+            row["token"] = V::Null;
+            row["wipePending"] = json!(false);
+            row["unprovisioned"] = json!(true);
+            Ok(())
+        })?)),
         "retire" => Ok(owner_view(change(E, key, |row| {
             if row["active"] != false {
                 return Err("Pause before retiring");
@@ -388,6 +410,7 @@ fn admin(v: V) -> Res {
             for k in ["k0", "k1", "k2", "token", "epoch"] {
                 row[k] = V::Null;
             }
+            row["wipePending"] = json!(false);
             row["retired"] = json!(true);
             Ok(())
         })?)),
@@ -422,11 +445,11 @@ fn authenticate(e: &V, v: &V) -> Res<u64> {
 }
 fn allowance(e: &V, day: u64) -> u64 {
     let spent = if num(e, "day") == day {
-        num(e, "spent")
+        num(e, "spentMsat")
     } else {
         0
     };
-    num(e, "limit").min(num(e, "daily").saturating_sub(spent))
+    (num(e, "limit") * 1000).min((num(e, "daily") * 1000).saturating_sub(spent))
 }
 fn scan(v: V) -> Res {
     let key = field(&v, "id")?;
@@ -442,7 +465,7 @@ fn scan(v: V) -> Res {
         }
         current["counter"] = json!(count);
         let available = allowance(&current, time / 86400);
-        let o = json!({"id":k,"challenge":token,"kind":"withdrawal","parent":key,"wallet":current["wallet"],"epoch":current["epoch"],"status":if available==0{"limited"}else{"paid"},"available":available,"counter":count,"created":time});
+        let o = json!({"id":k,"challenge":token,"kind":"withdrawal","parent":key,"wallet":current["wallet"],"epoch":current["epoch"],"status":if available<1000{"limited"}else{"unclaimed"},"available":available,"counter":count,"created":time});
         put(E, &current, Some(t))?;
         put(O, &o, Some(t))
     })?;
@@ -461,16 +484,16 @@ fn debit(e: &mut V, o: &V, amount: u64) -> Res<String> {
     }
     if num(e, "day") != day {
         e["day"] = json!(day);
-        e["spent"] = json!(0)
+        e["spentMsat"] = json!(0)
     }
-    e["spent"] = json!(num(e, "spent") + amount);
+    e["spentMsat"] = json!(num(e, "spentMsat") + amount);
     Ok(field(e, "wallet")?.into())
 }
 #[test]
 fn caps_each_tap_and_resets_utc() {
-    let e = json!({"limit":100,"daily":200,"day":3,"spent":185});
-    assert_eq!(allowance(&e, 3), 15);
-    assert_eq!(allowance(&e, 4), 100)
+    let e = json!({"limit":100,"daily":200,"day":3,"spentMsat":185125});
+    assert_eq!(allowance(&e, 3), 14875);
+    assert_eq!(allowance(&e, 4), 100000)
 }
 
 use lnbits::extension::utils_lightning as bolt;
@@ -481,20 +504,20 @@ fn withdraw(v: V) -> Res {
     let k = field(&v, "id")?;
     let o = get(O, k, None)?;
     let e = active(field(&o, "parent")?)?;
-    if o["status"] != "paid" || num(&o, "available") == 0 {
+    if o["status"] != "unclaimed" || num(&o, "available") == 0 {
         return Err("Unavailable");
     }
     let pay_link = format!(
         "lnurlp://{}/api/v1/ext/tapcards/refund/{k}",
         field(&e, "origin")?.split_once("://").ok_or("Origin")?.1
     );
-    let max = bounded(&o, "available", 1000000000)? * 1000;
+    let max = bounded(&o, "available", 1_000_000_000_000)?;
     Ok(
         json!({"tag":"withdrawRequest","callback":format!("{}/api/v1/ext/{APP}/redeem/{k}",text(&e,"origin")),"k1":field(&o,"challenge")?,"maxWithdrawable":max,"minWithdrawable":1000,"payLink":pay_link,"defaultDescription":e["title"]}),
     )
 }
 fn check_claim(o: &V, token: &str) -> Res<()> {
-    if o["status"] != "paid" || token.is_empty() || token != text(o, "challenge") {
+    if o["status"] != "unclaimed" || token.is_empty() || token != text(o, "challenge") {
         return Err("Invalid or used claim");
     }
     Ok(())
@@ -503,19 +526,18 @@ fn redeem(v: V) -> Res {
     let k = field(&v, "id")?;
     let token = field(&v, "k1")?;
     check_claim(&get(O, k, None)?, token)?;
-    let invoice = bolt::Bolt11Request {
-        bolt11: field(&v, "pr")?.into(),
-    };
-    let msat = bolt::invoice_amount_msat(&invoice)
+    let request = field(&v, "pr")?.to_owned();
+    let invoice = bolt::decode_invoice(&bolt::Invoice {
+        bolt11: request.clone(),
+    });
+    if !invoice.valid || invoice.expires_at.unwrap_or_default() <= now() {
+        return Err("Invalid or expired invoice");
+    }
+    let msat = invoice
         .amount_msat
-        .ok_or("Amount required")?;
-    if msat == 0 || !msat.is_multiple_of(1000) || msat > 1_000_000_000_000 {
-        return Err("Invalid amount");
-    }
-    let hash = bolt::invoice_payment_hash(&invoice).payment_hash;
-    if !rows(O, json!({"provider":hash}), 0)?.is_empty() {
-        return Err("Invoice already attempted");
-    }
+        .filter(|n| (1000..=1_000_000_000_000).contains(n))
+        .ok_or("Invalid amount")?;
+    let hash = invoice.payment_hash.ok_or("Missing payment hash")?;
     let wallet = tx(|t| {
         let mut o = get(O, k, Some(t))?;
         check_claim(&o, token)?;
@@ -523,7 +545,11 @@ fn redeem(v: V) -> Res {
         if e["active"] != true {
             return Err("Disabled");
         }
-        let wallet = debit(&mut e, &o, msat / 1000)?;
+        if by_provider(&hash, Some(t))?.is_some() {
+            return Err("Invoice already attempted");
+        }
+        let wallet = debit(&mut e, &o, msat)?;
+        o["started"] = json!(now());
         o["status"] = json!("reserved");
         o["outgoing"] = json!(hash);
         o["provider"] = json!(hash);
@@ -535,8 +561,8 @@ fn redeem(v: V) -> Res {
     })?;
     let response = h::pay_invoice(&h::PayInvoiceRequest {
         wallet_id: wallet.clone(),
-        payment_request: invoice.bolt11,
-        max_sat: Some(msat / 1000),
+        payment_request: request,
+        max_sat: Some(msat.div_ceil(1000)),
         description: APP.into(),
         extra: vec![],
     });
@@ -562,7 +588,7 @@ fn redeem(v: V) -> Res {
 }
 #[test]
 fn cannot_reuse_claim() {
-    let mut o = json!({"status":"paid","challenge":"x"});
+    let mut o = json!({"status":"unclaimed","challenge":"x"});
     assert!(check_claim(&o, "x").is_ok());
     assert!(check_claim(&o, "y").is_err());
     o["status"] = json!("reserved");
@@ -581,9 +607,9 @@ fn finish(key: &str, hash: &str, checking: Option<String>, state: &str) -> Res {
         if state == "failed" {
             let mut e = get(E, field(&o, "parent")?, Some(t))?;
             if e["day"] == o["day"] {
-                e["spent"] = json!(
-                    num(&e, "spent")
-                        .checked_sub(num(&o, "claimedMsat") / 1000)
+                e["spentMsat"] = json!(
+                    num(&e, "spentMsat")
+                        .checked_sub(num(&o, "claimedMsat"))
                         .ok_or("Invalid daily allowance")?
                 );
                 put(E, &e, Some(t))?;
@@ -602,12 +628,46 @@ fn outcome(status: Option<&str>, pending: bool, success: bool, reference: bool) 
         _ => "reserved",
     }
 }
-fn reconcile(key: &str) -> Res {
+fn reconcile(key: &str, v: &V) -> Res {
     let o = get(O, key, None)?;
     if o["status"] != "reserved" {
         return Err("No unresolved payout");
     }
     let hash = field(&o, "outgoing")?;
+    // Refresh only exposes an absolute amount. If a checking ID was lost,
+    // require a tagged debit from this wallet before resolving the reservation.
+    let known = !text(&o, "checking").is_empty();
+    if !known {
+        let start = num(&o, "started");
+        let history = h::list_payments(&h::ListPaymentsRequest {
+            wallet_id: field(&o, "wallet")?.into(),
+            limit: Some(100),
+            cursor: v["cursor"].as_str().map(Into::into),
+            from: Some(start.saturating_sub(1) as u32),
+            to: None,
+            direction: Some("outgoing".into()),
+            tag: Some(APP.into()),
+            status: None,
+        });
+        if let Some(debit) = history.items.iter().find(|p| {
+            p.payment_hash == hash
+                && p.amount_msat == -(num(&o, "claimedMsat") as i64)
+                && p.tag.as_deref() == Some(APP)
+                && u64::from(p.timestamp) >= start
+        }) {
+            match debit.status.as_str() {
+                "success" => return finish(key, hash, None, "claimed"),
+                "failed" => return finish(key, hash, None, "failed"),
+                _ => {}
+            }
+        } else if let Some(cursor) = history.next_cursor {
+            return Ok(json!({"cursor":cursor}));
+        } else {
+            return Err(
+                "No matching outgoing payment. Leave the allowance reserved and check the wallet",
+            );
+        }
+    }
     let checking = field(&o, "checking").unwrap_or(hash);
     let status = h::refresh_payment(&h::RefreshPaymentRequest {
         wallet_id: field(&o, "wallet")?.into(),
@@ -615,11 +675,15 @@ fn reconcile(key: &str) -> Res {
     });
     if status.payment_hash != hash
         || status.amount_msat != num(&o, "claimedMsat")
-        || (checking != hash && status.checking_id != checking)
+        || (known && status.checking_id != checking)
     {
         return Err("Payment mismatch");
     }
-    let known = !text(&o, "checking").is_empty();
+    if !known {
+        // Refresh can match either direction. Verify the new debit status on
+        // the next history lookup before releasing any funds.
+        return Err("Status refreshed. Reconcile again to check outgoing history");
+    }
     let state = outcome(Some(&status.status), status.pending, status.success, known);
     if state == "reserved" {
         return Err("Outcome uncertain. Do not retry.");
@@ -647,17 +711,52 @@ fn refund(v: V) -> Res {
     if !amount.is_multiple_of(1000) {
         return Err("Use whole satoshis");
     }
-    invoice(&e, amount / 1000, Some(key))
+    invoice(&e, amount / 1000, Some(key), "")
+}
+fn by_provider(provider: &str, t: Option<&str>) -> Res<Option<V>> {
+    let rows = h::storage_get_paginated(&h::StoragePaginatedRequest {
+        table: O.into(),
+        filters_json: json!({"provider":provider}).to_string(),
+        search: String::new(),
+        search_fields: vec![],
+        sort_by: "id".into(),
+        descending: false,
+        limit: 1,
+        offset: 0,
+        tx_id: t.map(Into::into),
+    });
+    let items: Vec<V> = serde_json::from_str(&rows.rows_json).map_err(|_| "Invalid list")?;
+    items.first().map(decode).transpose()
 }
 fn submit(v: V) -> Res {
     let e = active(field(&v, "id")?)?;
-    invoice(&e, bounded(&v, "sats", num(&e, "limit"))?, None)
+    let attempt = field(&v, "attempt")?;
+    bytes::<16>(attempt)?;
+    let provider = format!("topup-{}", attempt.to_lowercase());
+    if let Some(o) = by_provider(&provider, None)? {
+        if o["parent"] != e["id"]
+            || o["kind"] != "top-up"
+            || (v["recoverOnly"] != true && num(&v, "sats") != num(&o, "msat") / 1000)
+        {
+            return Err("Checkout attempt is already in use");
+        }
+        return Ok(json!({"id":o["id"],"status":o["status"],"pr":o["pr"]}));
+    }
+    if v["recoverOnly"] == true {
+        return Ok(json!({}));
+    }
+    invoice(&e, bounded(&v, "sats", num(&e, "limit"))?, None, &provider)
 }
-fn invoice(e: &V, amount: u64, hit: Option<&str>) -> Res {
+fn invoice(e: &V, amount: u64, hit: Option<&str>, provider: &str) -> Res {
     let key = challenge();
     let kind = if hit.is_some() { "refund" } else { "top-up" };
-    let order = json!({"id":key,"wallet":e["wallet"],"parent":e["id"],"kind":kind,"hit":hit,"msat":amount*1000,"created":now(),"status":"issuing"});
-    put(O, &order, None)?;
+    let order = json!({"id":key,"wallet":e["wallet"],"parent":e["id"],"kind":kind,"hit":hit,"provider":provider,"msat":amount*1000,"created":now(),"status":"issuing"});
+    tx(|t| {
+        if !provider.is_empty() && by_provider(provider, Some(t))?.is_some() {
+            return Err("Checkout already started. Refresh to recover");
+        }
+        put(O, &order, Some(t))
+    })?;
     let inv = h::create_invoice_public(&h::InvoicePublicRequest {
         source_id: key.clone(),
         amount: amount as f64,
@@ -680,17 +779,46 @@ fn invoice(e: &V, amount: u64, hit: Option<&str>) -> Res {
         if o["status"] != "issuing" {
             return Err("Invoice changed");
         }
+        o["pr"] = json!(inv.payment_request);
         o["hash"] = json!(inv.payment_hash);
         o["status"] = json!("pending");
         Ok(())
     })?;
-    Ok(
-        json!({"id":key,"pr":inv.payment_request,"routes":[],"successAction":{"tag":"message","message":"Payment received"}}),
-    )
+    if hit.is_some() {
+        return Ok(
+            json!({"id":key,"pr":inv.payment_request,"routes":[],"successAction":{"tag":"message","message":"Payment received"}}),
+        );
+    }
+    Ok(json!({"id":key,"status":"pending","pr":inv.payment_request}))
+}
+fn bind_incoming(key: &str, hash: &str) -> Res {
+    let o = get(O, key, None)?;
+    if o["status"] != "issuing" || !matches!(text(&o, "kind"), "top-up" | "refund") {
+        return Err("Not awaiting invoice recovery");
+    }
+    bytes::<32>(hash)?;
+    // The host checks ownership and source binding, including extension and wallet.
+    let status = h::invoice_status(&h::InvoiceStatusRequest {
+        payment_hash: hash.into(),
+        source_id: key.into(),
+    });
+    if i128::from(status.amount_msat) != i128::from(num(&o, "msat")) {
+        return Err("Invoice amount mismatch");
+    }
+    change(O, key, |row| {
+        if *row != o {
+            return Err("Invoice changed");
+        }
+        row["hash"] = json!(hash);
+        row["status"] = json!("pending");
+        Ok(())
+    })
 }
 fn mark_paid(key: &str) -> Res {
     change(O, key, |o| {
-        if o["status"] == "pending" && matches!(text(o, "kind"), "top-up" | "refund") {
+        if matches!(text(o, "status"), "pending" | "failed")
+            && matches!(text(o, "kind"), "top-up" | "refund")
+        {
             o["status"] = json!("settled");
             o["settled"] = json!(now());
         }
@@ -699,7 +827,10 @@ fn mark_paid(key: &str) -> Res {
 }
 fn settle(event: V) -> Res {
     let key = field(&event["extra"], "source_id")?;
-    let o = get(O, key, None)?;
+    let mut o = get(O, key, None)?;
+    if o["status"] == "issuing" {
+        o = bind_incoming(key, field(&event, "paymentHash")?)?;
+    }
     if !matches(&o, &event) {
         return Err("Payment mismatch");
     }
@@ -732,7 +863,7 @@ fn receipt(v: V) -> Res {
             })?;
         }
     }
-    Ok(json!({"status":o["status"],"sats":num(&o,"msat")/1000}))
+    Ok(json!({"status":o["status"],"sats":num(&o,"msat")/1000,"pr":o["pr"]}))
 }
 #[test]
 fn ambiguous_payout_does_not_restore_allowance() {

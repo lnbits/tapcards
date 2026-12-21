@@ -176,11 +176,42 @@ async def run_tests(base):
             dashboard = json.dumps(await call("GET", "/dashboard"))
             assert all(payload[k] not in dashboard for k in ["k0", "k1", "k2"])
             assert access["token"] not in dashboard
-        assert (
-            await api.post(
-                url + "/manage", json=dict(action="toggle", id=generated["id"])
+
+        async def change_card(action, **kw):
+            return await call(
+                "POST", "/manage", dict(action=action, id=generated["id"], **kw)
             )
-        ).status_code == 400
+
+        async def blocked(action, **kw):
+            assert (
+                await api.post(
+                    url + "/manage", json=dict(action=action, id=generated["id"], **kw)
+                )
+            ).status_code == 400
+
+        await blocked("toggle")
+        await blocked("authorize", wipe=False)
+        retry = await change_card("authorize", wipe=True)
+        recovered = await change_card(
+            "provision", wipe=True, uid=generated["uid"], token=retry["token"]
+        )
+        assert recovered == payload
+        rotation = await change_card("rotate")
+        assert (
+            rotation["unprovisioned"]
+            and not rotation["active"]
+            and not rotation["wipePending"]
+        )
+        await blocked("rotate")
+        await blocked("toggle")
+        auth = await change_card("authorize", wipe=False)
+        fresh = await change_card(
+            "provision", uid=generated["uid"], token=auth["token"]
+        )
+        assert all(fresh[k] != payload[k] for k in ("k0", "k1", "k2"))
+        await change_card("retire")
+        await blocked("toggle")
+        await blocked("authorize", wipe=True)
         print(
             "Verified UID binding, owner-only provisioning, replay rejection and wipe"
         )
@@ -278,9 +309,12 @@ async def run_tests(base):
         revoked = await call("GET", simulated_scan(last + 1))
         for _ in range(2):
             await call("POST", "/manage", dict(id=entry["id"], action="toggle"))
+        fresh_bill = await create_invoice(
+            wallet_id=dest["id"], amount=5, memo="Revoked tap"
+        )
         assert (
             await api.get(
-                revoked["callback"], params=dict(k1=revoked["k1"], pr=bill["bolt11"])
+                revoked["callback"], params=dict(k1=revoked["k1"], pr=fresh_bill.bolt11)
             )
         ).json()["status"] == "ERROR"
 
@@ -308,7 +342,8 @@ async def run_tests(base):
         board = await call("GET", "/dashboard")
         assert any(o["status"] == "failed" for o in board["orders"])
         assert (
-            next(e for e in board["entries"] if e["id"] == entry["id"])["spent"] == 10
+            next(e for e in board["entries"] if e["id"] == entry["id"])["spentMsat"]
+            == 10000
         )
         pending = await call("GET", simulated_scan(last + 3))
         payout = await create_invoice(
@@ -336,6 +371,68 @@ async def run_tests(base):
         assert (
             await api.post(url + "/manage", json=dict(action="reconcile", id=hit))
         ).status_code == 400
+
+        def missing_reference(payment):
+            return _pay_invoice_response(payment).model_copy(
+                update=dict(
+                    ok=False,
+                    checking_id=None,
+                    payment_hash=None,
+                    amount_msat=0,
+                    status=None,
+                    success=False,
+                )
+            )
+
+        lost = await call("GET", simulated_scan(last + 4))
+        paid = await create_invoice(
+            wallet_id=dest["id"], amount=5, memo="Lost response"
+        )
+        with patch(
+            "lnbits.core.wasm_ext.api.host._pay_invoice_response", missing_reference
+        ):
+            res = await api.get(
+                lost["callback"], params=dict(k1=lost["k1"], pr=paid.bolt11)
+            )
+            assert res.json()["status"] == "ERROR"
+        identifier = urlsplit(lost["callback"]).path.split("/")[-1]
+        assert (await call("POST", "/manage", dict(action="reconcile", id=identifier)))[
+            "status"
+        ] == "claimed"
+
+        # A matching incoming payment in the card wallet is never a payout.
+        unknown = await call("GET", simulated_scan(last + 5))
+        other = await create_invoice(
+            wallet_id=wallet["id"], amount=2, memo="Incoming only"
+        )
+        res = await api.get(
+            unknown["callback"], params=dict(k1=unknown["k1"], pr=other.bolt11)
+        )
+        assert res.json()["status"] == "ERROR"
+        unknown_id = urlsplit(unknown["callback"]).path.split("/")[-1]
+        async with httpx.AsyncClient(
+            base_url=base, headers={"X-Api-Key": dest["adminkey"]}, trust_env=False
+        ) as sender:
+            (
+                await sender.post(
+                    "/api/v1/payments", json={"out": True, "bolt11": other.bolt11}
+                )
+            ).raise_for_status()
+        assert (
+            await api.post(
+                url + "/manage", json=dict(action="reconcile", id=unknown_id)
+            )
+        ).status_code == 400
+        board = await call("GET", "/dashboard")
+        assert (
+            next(o for o in board["orders"] if o["id"] == unknown_id)["status"]
+            == "reserved"
+        )
+        assert (
+            next(e for e in board["entries"] if e["id"] == entry["id"])["spentMsat"]
+            == 32000
+        )
+        assert (await call("GET", simulated_scan(last + 6)))["maxWithdrawable"] == 18000
         print("Verified disabled tap, definite failure, pending and recovered payout")
         path = urlsplit(claim["payLink"]).path
         refund = (await api.get(path)).raise_for_status().json()
@@ -349,7 +446,17 @@ async def run_tests(base):
             .raise_for_status()
             .json()
         )
-        topup = await call("POST", "/submit/" + entry["id"], {"sats": 3})
+        checkout = "/submit/" + entry["id"]
+        attempt = "ab" * 16
+        recovery = dict(attempt=attempt, recoverOnly=True)
+        assert await call("POST", checkout, recovery) == {}
+        topup = await call("POST", checkout, dict(sats=3, attempt=attempt))
+        for args in [dict(sats=3, attempt=attempt), recovery]:
+            repeated = await call("POST", checkout, args)
+            assert repeated["pr"] == topup["pr"] and repeated["id"] == topup["id"]
+        assert (
+            await api.post(url + checkout, json=dict(sats=4, attempt=attempt))
+        ).status_code == 400
         async with httpx.AsyncClient(
             base_url=base,
             headers={"X-Api-Key": dest["adminkey"]},
@@ -374,6 +481,44 @@ async def run_tests(base):
             "top-up",
         ]
         assert all("challenge" not in o for o in history)
+        from lnbits.core.services.payments import create_payment_request
+
+        interrupted_invoices = []
+
+        async def interrupt_invoice(*args, **kwargs):
+            payment = await create_payment_request(*args, **kwargs)
+            interrupted_invoices.append(payment)
+            raise ValueError("Simulated lost invoice result")
+
+        request = dict(attempt="21" * 16, sats=3)
+        with patch(
+            "lnbits.core.services.payments.create_payment_request", interrupt_invoice
+        ):
+            assert (await api.post(url + checkout, json=request)).is_error
+        waiting = await call("POST", checkout, request)
+        assert waiting["status"] == "issuing" and not waiting["pr"]
+        assert len(interrupted_invoices) == 1
+        original_invoice = interrupted_invoices[0]
+        recover = dict(action="recover", id=waiting["id"])
+        wrong = await api.post(
+            url + "/manage", json=dict(recover, hash=other.payment_hash)
+        )
+        assert wrong.is_error
+        waiting_status = await call(
+            "POST", "/manage", dict(recover, hash=original_invoice.payment_hash)
+        )
+        assert waiting_status["status"] == "pending"
+        async with httpx.AsyncClient(
+            base_url=base, headers={"X-Api-Key": dest["adminkey"]}, trust_env=False
+        ) as sender:
+            (
+                await sender.post(
+                    "/api/v1/payments",
+                    json={"out": True, "bolt11": original_invoice.bolt11},
+                )
+            ).raise_for_status()
+        assert (await call("GET", "/receipt/" + waiting["id"]))["status"] == "settled"
+        print("Verified interrupted issuance, source-bound recovery and settlement")
         print("Verified refund payLink, top-up and stable history")
 
         print("Verified owner and public routes", EXT, flush=True)
