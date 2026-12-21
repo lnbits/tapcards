@@ -1,0 +1,224 @@
+{
+  "id": "tapcards",
+  "name": "Tap Cards",
+  "short_description": "Self custody Bolt Cards with one time LNURLw",
+  "version": "0.1.0",
+  "min_lnbits_version": "1.8.0-rc1",
+  "extension_type": "wasm",
+  "admin_only": false,
+  "warning": "Development build for isolated FakeWallet testing only.",
+  "ui_routes": [
+    {
+      "path": "/tapcards",
+      "entrypoint": "ui/index.html",
+      "auth": "user"
+    },
+    {
+      "path": "/tapcards/p/{id}",
+      "entrypoint": "ui/index.html",
+      "auth": "public",
+      "path_params": {
+        "id": "id"
+      }
+    }
+  ],
+  "api_routes": [
+    {
+      "method": "POST",
+      "path": "/manage",
+      "export": "manage",
+      "auth": "user",
+      "response_mode": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/dashboard",
+      "export": "dashboard",
+      "auth": "user",
+      "response_mode": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/view/{id}",
+      "export": "show",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/submit/{id}",
+      "export": "submit",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/refund/{id}",
+      "export": "refund",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "orders",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/redeem/{id}",
+      "export": "redeem",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "orders",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/scan/{id}",
+      "export": "scan",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/receipt/{id}",
+      "export": "receipt",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "orders",
+        "idParam": "id"
+      }
+    }
+  ],
+  "permissions": [
+    {
+      "id": "ext.storage.read",
+      "description": "Load your settings and records."
+    },
+    {
+      "id": "ext.storage.write",
+      "description": "Persist your settings and records."
+    },
+    {
+      "id": "ext.storage.transaction",
+      "description": "Keep concurrent changes consistent."
+    },
+    {
+      "id": "utils.basic",
+      "description": "Generate secure identifiers and validate input."
+    },
+    {
+      "id": "wallet.list",
+      "description": "Choose an owned wallet."
+    },
+    {
+      "id": "wallet.pay_invoice_background",
+      "description": "Pay verified card withdrawals within the configured limits."
+    },
+    {
+      "id": "wallet.payments.refresh",
+      "description": "Reconcile a reserved withdrawal from the owning wallet."
+    },
+    {
+      "id": "wallet.create_invoice_public",
+      "description": "Receive top-ups and refunds on the wallet bound to the card.",
+      "policies": [
+        {
+          "table": "orders",
+          "wallet_field": "wallet"
+        }
+      ]
+    },
+    {
+      "id": "wallet.invoice_status",
+      "description": "Verify incoming payments before recording them."
+    }
+  ],
+  "wasm": {
+    "module": "wasm/tapcards.wasm",
+    "wit": "wasm/tapcards.wit",
+    "world": "tapcards",
+    "exports": [
+      {
+        "name": "manage",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "dashboard",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "show",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "submit",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "refund",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "redeem",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "scan",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "settle",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "receipt",
+        "visibility": "public",
+        "sync": true
+      }
+    ]
+  },
+  "events": {
+    "onInvoicePaid": "settle"
+  }
+}

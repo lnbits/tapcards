@@ -1,0 +1,43 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.1
+      LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/core
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: lnbits/lnbits
+          ref: 65ac92cb83845e841560c122f2f4f53720c8f9ae
+          path: .ci/core
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: rustup toolchain install 1.96.1 --profile minimal --component rustfmt,clippy --target wasm32-wasip2
+      - run: make check
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: '3.12'
+          working-directory: .ci/core
+      - working-directory: .ci/core
+        run: |
+          uv sync --locked
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+      - run: make test-integration PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
+      - run: cd dist && sha256sum -c SHA256SUMS
