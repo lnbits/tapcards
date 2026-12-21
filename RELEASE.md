@@ -1,6 +1,6 @@
 # Tap Cards 0.2.0 development prerelease
 
-For isolated FakeWallet testing with synthetic cards and disposable keys. Requires LNbits 1.8.0-rc1 with the APIs in [tested dev commit 1e194543](https://github.com/lnbits/lnbits/commit/1e19454393f2f3b8479ec2decd1e1ff636c20ea8).
+For isolated FakeWallet testing with synthetic cards and disposable keys. Requires LNbits 1.8.0-rc1 with the APIs in [tested dev commit 4b32abc8](https://github.com/lnbits/lnbits/commit/4b32abc8d08782eddfd8f204afac73784259c6c6).
 
 - Added encrypted owner-only imports and two authenticated writer response formats. Plaintext key imports are rejected.
 - Added exact millisatoshi spending limits, daily balances, card history filters and payment references in CSV exports.
