@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish verified development prerelease
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -41,3 +46,54 @@ jobs:
           npx playwright install --with-deps chromium
       - run: make test-integration PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
       - run: cd dist && sha256sum -c SHA256SUMS
+      - name: Verify crate, component and manifest versions
+        run: |
+          python3 - <<'PYTHON'
+          import json, pathlib, tomllib, zipfile
+          config = json.loads(pathlib.Path("config.json").read_text())
+          crate = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]
+          assert crate["version"] == config["version"]
+          archive, = pathlib.Path("dist").glob("*.zip")
+          with zipfile.ZipFile(archive) as z:
+              assert json.loads(z.read(config["id"] + "/config.json")) == config
+              assert z.read(config["id"] + "/" + config["wasm"]["module"]).startswith(b"\0asm")
+          PYTHON
+      - name: Upgrade populated v0.1.0 storage in FakeWallet
+        env:
+          LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/core
+        run: |
+          curl --fail --location --retry 3 'https://github.com/lnbits/tapcards/releases/download/v0.1.0/tapcards-0.1.0.zip' -o "$RUNNER_TEMP/previous.zip"
+          "$LNBITS_CORE_PATH/.venv/bin/python" dev/check_upgrade.py "$RUNNER_TEMP/previous.zip" dist/*.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+            RELEASE.md
+          if-no-files-found: error
+
+  preview:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_preview
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified
+      - name: Publish the verified development prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          zip=(dist/*.zip)
+          test "${#zip[@]}" -eq 1
+          version=$(unzip -p "${zip[0]}" tapcards/config.json | jq -er '.version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA" --silent
+          gh release create "v$version" "${zip[0]}" dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --notes-file RELEASE.md
