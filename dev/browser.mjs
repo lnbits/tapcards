@@ -65,17 +65,70 @@ async function management(frame, width, page) {
   await page.getByText('Download CSV?', { exact: true }).waitFor()
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
   await frame.getByText('Export this page as CSV').click()
+  const fixture = frame.locator('section').filter({
+    has: frame.getByRole('heading', { name: 'Fixture', exact: true }),
+  })
+  await fixture.getByText('Used or reserved today · 34.001 sats').waitFor()
+  await fixture.getByRole('button', { name: 'View transactions' }).click()
+  await frame.getByText('Card · Fixture', { exact: true }).waitFor()
+  await frame.getByLabel('Filter this page').selectOption('unresolved')
   await frame
-    .getByRole('button', { name: 'Pause', exact: true })
+    .getByText('withdrawal · reserved', { exact: true })
     .first()
-    .click()
-  await frame
-    .getByRole('button', { name: 'Resume', exact: true })
-    .first()
-    .click()
-  await frame
-    .getByRole('button', { name: 'Pause', exact: true })
-    .first()
+    .waitFor()
+  assert.equal(
+    await frame.getByText('withdrawal · claimed', { exact: true }).count(),
+    0,
+  )
+  await frame.getByLabel('Filter this page').selectOption('withdrawal')
+  await frame.getByText('2.001 sats', { exact: true }).waitFor()
+  await frame.getByRole('button', { name: 'All cards' }).click()
+  await frame.getByLabel('Filter this page').selectOption('')
+  await fixture.getByRole('button', { name: 'Pause', exact: true }).click()
+  await fixture.getByRole('button', { name: 'Resume', exact: true }).click()
+  await fixture.getByRole('button', { name: 'Pause', exact: true }).waitFor()
+  await frame.getByText('New card', { exact: true }).click()
+  const form = frame.locator('details').filter({ hasText: 'New card' }).first()
+  const title = 'Encrypted import ' + width
+  await form.locator('[name=title]').fill(title)
+  await form
+    .locator('[name=uid]')
+    .fill(width === 390 ? '11223344556689' : '11223344556688')
+  await form.locator('[name=limit]').fill('2.001')
+  await form.locator('[name=daily]').fill('5.025')
+  let imported = false,
+    plaintext = false
+  page.on('request', (req) => {
+    if (req.method() !== 'POST' || !req.url().endsWith('/manage')) return
+    const body = req.postDataJSON()
+    if (body.action === 'import' && body.ciphertext) imported = true
+    if (body.k0 || body.k1 || body.k2) plaintext = true
+  })
+  // Generate disposable key material inside the fixture. Never transfer it
+  // to Playwright, test output, screenshots or the process environment.
+  await form.locator('input[type=password]').evaluateAll((inputs) => {
+    for (const input of inputs) {
+      input.value = crypto.randomUUID().replaceAll('-', '')
+    }
+  })
+  await form.getByRole('button', { name: 'Create', exact: true }).click()
+  await frame.getByRole('heading', { name: title, exact: true }).waitFor()
+  assert.ok(imported && !plaintext)
+  assert.ok(
+    await form
+      .locator('input[type=password]')
+      .evaluateAll((inputs) => inputs.every((i) => !i.value)),
+  )
+  const importedCard = frame
+    .locator('section')
+    .filter({ has: frame.getByRole('heading', { name: title, exact: true }) })
+  await importedCard
+    .getByText('2.001 sats per tap · 5.025 sats per UTC day')
+    .waitFor()
+  await importedCard.getByRole('button', { name: 'Pause', exact: true }).click()
+  await importedCard.getByText('Provision test card').click()
+  await importedCard
+    .getByRole('button', { name: 'Show UID POST data' })
     .waitFor()
 }
 

@@ -113,6 +113,8 @@ fn owner_view(mut v: V) -> V {
         "k0",
         "k1",
         "k2",
+        "k3",
+        "k4",
         "privateKey",
         "password",
         "token",
@@ -126,17 +128,99 @@ fn owner_view(mut v: V) -> V {
 }
 fn dashboard(v: V) -> Res {
     let offset = num(&v, "offset").min(1_000_000) as u32;
-    let entries: Vec<_> = rows(E, json!({}), offset)?
+    let day = now() / 86400;
+    let mut filter = json!({});
+    if !text(&v, "wallet").is_empty() {
+        filter["wallet"] = json!(field(&v, "wallet")?);
+    }
+    let entries: Vec<_> = rows(E, filter.clone(), offset)?
         .into_iter()
-        .map(owner_view)
+        .map(|mut card| {
+            let spent = if num(&card, "day") == day {
+                num(&card, "spentMsat")
+            } else {
+                0
+            };
+            card["todayMsat"] = json!(spent);
+            card["remainingMsat"] = json!(cap(&card, "daily").saturating_sub(spent));
+            card["writerReady"] = json!(card["k0"].is_string());
+            owner_view(card)
+        })
         .collect();
-    let orders: Vec<_> = rows(O, json!({}), offset)?
-        .into_iter()
-        .map(owner_view)
-        .collect();
+    if !text(&v, "card").is_empty() {
+        let card = field(&v, "card")?;
+        get(E, card, None)?;
+        filter["parent"] = json!(card);
+    }
+    let mut orders = rows(O, filter, offset)?;
+    // Page by immutable ID, then show newest first within each page.
+    orders.sort_by_key(|row| std::cmp::Reverse(num(row, "created")));
+    let orders: Vec<_> = orders.into_iter().map(owner_view).collect();
     Ok(json!({"entries":entries,"orders":orders,"wallets":wallet_list()}))
 }
+// Management request bodies can be audited before the guest executes.
+// Accept key imports only in an owner-bound, one-use NIP-44 envelope.
+fn discard_nonce(nonce: &str, t: &str) -> Res<()> {
+    h::storage_delete(&h::StorageDeleteRequest {
+        table: "challenges".into(),
+        id: nonce.into(),
+        tx_id: Some(t.into()),
+    })
+    .ok
+    .then_some(())
+    .ok_or("Import unavailable")
+}
+fn prepare_import() -> Res {
+    let keys = lnbits::extension::nostr::generate_keypair();
+    let nonce = id();
+    let previous = rows("challenges", json!({}), 0)?;
+    tx(|t| {
+        for old in previous {
+            discard_nonce(field(&old, "id")?, t)?;
+        }
+        put(
+            "challenges",
+            &json!({"id":nonce,"secret":keys.private_key,"expires":now()+60}),
+            Some(t),
+        )
+    })?;
+    Ok(json!({"nonce":nonce,"publicKey":keys.public_key}))
+}
+fn imported(v: &V) -> Res {
+    use lnbits::extension::nostr;
+    let nonce = field(v, "nonce")?;
+    let request = tx(|t| {
+        let request = get("challenges", nonce, Some(t))?;
+        discard_nonce(nonce, t)?;
+        Ok(request)
+    })?;
+    if num(&request, "expires") <= now() {
+        return Err("Import expired");
+    }
+    let plaintext = nostr::nip44_decrypt(&nostr::DecryptInput {
+        private_key: field(&request, "secret")?.into(),
+        public_key: field(v, "sender")?.into(),
+        ciphertext: text(v, "ciphertext").into(),
+    })
+    .plaintext;
+    let data: V = serde_json::from_str(&plaintext).map_err(|_| "Invalid import")?;
+    if data["nonce"] != nonce || data["action"] != "create" {
+        return Err("Invalid import");
+    }
+    Ok(data)
+}
 fn manage(v: V) -> Res {
+    if ["k0", "k1", "k2"].iter().any(|k| !text(&v, k).is_empty()) {
+        return Err("Encrypt card keys before import");
+    }
+    let v = match text(&v, "action") {
+        "prepare" => return prepare_import(),
+        "import" => imported(&v)?,
+        _ => v,
+    };
+    if text(&v, "description").len() > 2000 {
+        return Err("Description too long");
+    }
     if matches!(text(&v, "action"), "create" | "edit") && field(&v, "title")?.len() > 100 {
         return Err("Card name too long");
     }
@@ -264,7 +348,7 @@ fn rejects_bad_amounts() {
 
 use soft_aes::aes::{aes_cmac, aes_dec_block};
 fn bytes<const N: usize>(s: &str) -> Res<[u8; N]> {
-    if s.len() != 2 * N || !s.is_ascii() {
+    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid hex length");
     }
     let mut result = [0; N];
@@ -276,15 +360,79 @@ fn bytes<const N: usize>(s: &str) -> Res<[u8; N]> {
 fn new_key() -> String {
     bolt::random_secret_and_hash(bolt::RandomSecretAndHashRequest { length: 16 }).secret
 }
+// Decimal limits travel as strings. Never derive an authorization from a
+// binary float or truncate a fraction smaller than one millisatoshi.
+fn decimal_msat(value: &V) -> Res<u64> {
+    let invalid = "Use 1 to 1000000000 sats, with up to three decimals";
+    let msat = if let Some(sats) = value.as_u64() {
+        sats.checked_mul(1000).ok_or(invalid)?
+    } else {
+        let digits = value.as_str().ok_or(invalid)?;
+        let (whole, fraction) = match digits.split_once('.') {
+            Some((_, "")) => return Err(invalid),
+            Some(parts) => parts,
+            None => (digits, ""),
+        };
+        if whole.is_empty()
+            || whole.len() > 10
+            || fraction.len() > 3
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid);
+        }
+        let units: u64 = whole.parse().map_err(|_| invalid)?;
+        let extra: u64 = format!("{fraction:0<3}").parse().map_err(|_| invalid)?;
+        units * 1000 + extra
+    };
+    (1000..=1_000_000_000_000)
+        .contains(&msat)
+        .then_some(msat)
+        .ok_or(invalid)
+}
+fn cap(card: &V, key: &str) -> u64 {
+    // v0.1 stored integer satoshi fields. Invalid records fail closed.
+    decimal_msat(&card[key]).unwrap_or_default()
+}
 fn limits(e: &mut V, v: &V) -> Res<()> {
-    e["limit"] = json!(bounded(v, "limit", 1_000_000_000)?);
-    e["daily"] = json!(bounded(v, "daily", 1_000_000_000)?);
+    for name in ["limit", "daily"] {
+        let msat = decimal_msat(&v[name])?;
+        e[name] = if msat.is_multiple_of(1000) {
+            json!(msat / 1000)
+        } else {
+            json!(format!("{}.{:03}", msat / 1000, msat % 1000))
+        };
+    }
     Ok(())
+}
+// v0.1 accepted a plus sign in place of a leading zero of a hex byte.
+// Keep such historical UIDs reserved, including those of retired cards.
+fn legacy_uid_exists(uid: &str) -> Res<bool> {
+    let aliases = h::storage_get_paginated(&h::StoragePaginatedRequest {
+        table: E.into(),
+        filters_json: "{}".into(),
+        search: "+".into(),
+        search_fields: vec!["provider".into()],
+        sort_by: "id".into(),
+        descending: false,
+        limit: 100,
+        offset: 0,
+        tx_id: None,
+    });
+    let items: Vec<V> = serde_json::from_str(&aliases.rows_json).map_err(|_| "Invalid list")?;
+    if aliases.total > items.len() as u64 {
+        return Err("Review legacy card identifiers before creating more cards");
+    }
+    Ok(items
+        .iter()
+        .any(|r| text(r, "provider").replace('+', "0") == uid))
 }
 fn configure(e: &mut V, v: &V) -> Res<()> {
     let uid = field(v, "uid")?.to_uppercase();
     bytes::<7>(&uid)?;
-    if !rows(E, json!({"provider":uid}), 0)?.is_empty() {
+    if !rows(E, json!({"provider":uid}), 0)?.is_empty() || legacy_uid_exists(&uid)? {
         return Err("UID already registered");
     }
     e["uid"] = json!(uid);
@@ -330,12 +478,23 @@ fn provision(v: &V) -> Res {
     let key = field(v, "id")?;
     let token = field(v, "token")?;
     let wipe = v["wipe"] == true;
+    let upper = writer_format(v)?;
+    let uid = if upper {
+        field(v, "UID")?
+    } else {
+        field(v, "uid")?
+    };
+    if v.get(if upper { "uid" } else { "UID" }).is_some() {
+        return Err("Ambiguous UID");
+    }
     tx(|t| {
         let mut row = get(E, key, Some(t))?;
         if row["active"] != false
             || row["token"] != token
             || num(&row, "until") <= now()
-            || row["uid"] != field(v, "uid")?.to_uppercase()
+            || row["uid"] != uid.to_uppercase()
+            || row["retired"] == true
+            || (row["upper"] == true) != upper
             || row["wipe"] != wipe
         {
             return Err("Invalid or expired authorization");
@@ -348,12 +507,10 @@ fn provision(v: &V) -> Res {
                 .1,
             key
         );
-        let mut payload = json!({"protocol_name":"new_bolt_card_response","protocol_version":"1","id":"1","card_name":row["title"],"lnurlw_base":base,
-            "k0":field(&row,"k0")?,"k1":field(&row,"k1")?,"k2":field(&row,"k2")?,"k3":row["k1"],"k4":row["k2"]});
+        let mut payload = writer_payload(&row, &base, upper)?;
         row["token"] = V::Null;
         row["epoch"] = json!(challenge());
         row["unprovisioned"] = json!(false);
-        payload["uid"] = row["uid"].clone();
         if wipe {
             // Recoverable with fresh authorization until the writer confirms success.
             payload["action"] = json!("wipe");
@@ -362,6 +519,35 @@ fn provision(v: &V) -> Res {
         put(E, &row, Some(t))?;
         Ok(payload)
     })
+}
+fn writer_format(v: &V) -> Res<bool> {
+    match v.get("format").and_then(V::as_str) {
+        None if v.get("format").is_none() => Ok(false),
+        Some("standard") => Ok(false),
+        Some("uid-post") => Ok(true),
+        _ => Err("Invalid writer format"),
+    }
+}
+// Match both Boltcard writer response shapes. Only the authenticated,
+// single-use provisioning operation may return these private fields.
+fn writer_payload(row: &V, base: &str, upper: bool) -> Res {
+    let k0 = field(row, "k0")?;
+    let k1 = field(row, "k1")?;
+    let k2 = field(row, "k2")?;
+    if upper {
+        let url = base.replacen("lnurlw://", "LNURLW://", 1);
+        Ok(
+            json!({"PROTOCOL_NAME":"NEW_BOLT_CARD_RESPONSE","PROTOCOL_VERSION":"1","ID":"1",
+            "CARD_NAME":row["title"],"LNURLW_BASE":url,"LNURLW":url,
+            "K0":k0,"K1":k1,"K2":k2,"K3":k1,"K4":k2}),
+        )
+    } else {
+        Ok(
+            json!({"protocol_name":"new_bolt_card_response","protocol_version":"1","id":"1",
+            "card_name":row["title"],"lnurlw_base":base,"uid":row["uid"],
+            "k0":k0,"k1":k1,"k2":k2,"k3":k1,"k4":k2}),
+        )
+    }
 }
 fn admin(v: V) -> Res {
     let key = field(&v, "id")?;
@@ -376,6 +562,7 @@ fn admin(v: V) -> Res {
                 {
                     return Err("Pause a card with a management key first");
                 }
+                row["upper"] = json!(writer_format(&v)?);
                 row["token"] = json!(token);
                 row["until"] = json!(now() + 120);
                 row["wipe"] = json!(v["wipe"] == true);
@@ -385,6 +572,8 @@ fn admin(v: V) -> Res {
         }
         "provision" => provision(&v),
         "reconcile" => reconcile(key, &v),
+        "refresh" => refresh_invoice(key),
+        "find" => find_invoice(key, &v),
         "recover" => {
             bind_incoming(key, field(&v, "hash")?)?;
             receipt(json!({"id":key}))
@@ -449,7 +638,7 @@ fn allowance(e: &V, day: u64) -> u64 {
     } else {
         0
     };
-    (num(e, "limit") * 1000).min((num(e, "daily") * 1000).saturating_sub(spent))
+    cap(e, "limit").min(cap(e, "daily").saturating_sub(spent))
 }
 fn scan(v: V) -> Res {
     let key = field(&v, "id")?;
@@ -465,7 +654,7 @@ fn scan(v: V) -> Res {
         }
         current["counter"] = json!(count);
         let available = allowance(&current, time / 86400);
-        let o = json!({"id":k,"challenge":token,"kind":"withdrawal","parent":key,"wallet":current["wallet"],"epoch":current["epoch"],"status":if available<1000{"limited"}else{"unclaimed"},"available":available,"counter":count,"created":time});
+        let o = json!({"id":k,"previousCounter":e["counter"],"challenge":token,"kind":"withdrawal","parent":key,"wallet":current["wallet"],"epoch":current["epoch"],"status":if available<1000{"limited"}else{"unclaimed"},"available":available,"counter":count,"created":time});
         put(E, &current, Some(t))?;
         put(O, &o, Some(t))
     })?;
@@ -474,7 +663,7 @@ fn scan(v: V) -> Res {
 fn debit(e: &mut V, o: &V, amount: u64) -> Res<String> {
     let time = now();
     let day = time / 86400;
-    if time > num(o, "created") + 120
+    if time >= num(o, "created") + 120
         || o["epoch"] != e["epoch"]
         || o["counter"] != e["counter"]
         || amount > num(o, "available")
@@ -562,6 +751,8 @@ fn redeem(v: V) -> Res {
     let response = h::pay_invoice(&h::PayInvoiceRequest {
         wallet_id: wallet.clone(),
         payment_request: request,
+        // The API ceiling is expressed in whole sats. The signed, fixed
+        // invoice and exact msat reservation above determine the payout.
         max_sat: Some(msat.div_ceil(1000)),
         description: APP.into(),
         extra: vec![],
@@ -617,6 +808,7 @@ fn finish(key: &str, hash: &str, checking: Option<String>, state: &str) -> Res {
         }
         o["checking"] = json!(checking);
         o["status"] = json!(state);
+        o["updated"] = json!(now());
         put(O, &o, Some(t))?;
         Ok(json!({"status":state}))
     })
@@ -628,6 +820,27 @@ fn outcome(status: Option<&str>, pending: bool, success: bool, reference: bool) 
         _ => "reserved",
     }
 }
+fn debit_status(o: &V, v: &V) -> Res<(Option<String>, Option<String>)> {
+    let hash = field(o, "outgoing")?;
+    let start = num(o, "started");
+    let history = h::list_payments(&h::ListPaymentsRequest {
+        wallet_id: field(o, "wallet")?.into(),
+        limit: Some(100),
+        cursor: v["cursor"].as_str().map(Into::into),
+        from: Some(start.saturating_sub(1) as u32),
+        to: None,
+        direction: Some("outgoing".into()),
+        tag: Some(APP.into()),
+        status: None,
+    });
+    let matching = history.items.into_iter().find(|p| {
+        p.payment_hash == hash
+            && p.amount_msat == -(num(o, "claimedMsat") as i64)
+            && p.tag.as_deref() == Some(APP)
+            && u64::from(p.timestamp) >= start
+    });
+    Ok((matching.map(|p| p.status), history.next_cursor))
+}
 fn reconcile(key: &str, v: &V) -> Res {
     let o = get(O, key, None)?;
     if o["status"] != "reserved" {
@@ -638,34 +851,17 @@ fn reconcile(key: &str, v: &V) -> Res {
     // require a tagged debit from this wallet before resolving the reservation.
     let known = !text(&o, "checking").is_empty();
     if !known {
-        let start = num(&o, "started");
-        let history = h::list_payments(&h::ListPaymentsRequest {
-            wallet_id: field(&o, "wallet")?.into(),
-            limit: Some(100),
-            cursor: v["cursor"].as_str().map(Into::into),
-            from: Some(start.saturating_sub(1) as u32),
-            to: None,
-            direction: Some("outgoing".into()),
-            tag: Some(APP.into()),
-            status: None,
-        });
-        if let Some(debit) = history.items.iter().find(|p| {
-            p.payment_hash == hash
-                && p.amount_msat == -(num(&o, "claimedMsat") as i64)
-                && p.tag.as_deref() == Some(APP)
-                && u64::from(p.timestamp) >= start
-        }) {
-            match debit.status.as_str() {
-                "success" => return finish(key, hash, None, "claimed"),
-                "failed" => return finish(key, hash, None, "failed"),
-                _ => {}
+        let (debit, next) = debit_status(&o, v)?;
+        match debit.as_deref() {
+            Some("success") => return finish(key, hash, None, "claimed"),
+            Some("failed") => return finish(key, hash, None, "failed"),
+            Some(_) => {}
+            None if next.is_some() => return Ok(json!({"cursor":next})),
+            None => {
+                return Err(
+                    "No matching outgoing payment. Leave the allowance reserved and check the wallet",
+                );
             }
-        } else if let Some(cursor) = history.next_cursor {
-            return Ok(json!({"cursor":cursor}));
-        } else {
-            return Err(
-                "No matching outgoing payment. Leave the allowance reserved and check the wallet",
-            );
         }
     }
     let checking = field(&o, "checking").unwrap_or(hash);
@@ -680,9 +876,19 @@ fn reconcile(key: &str, v: &V) -> Res {
         return Err("Payment mismatch");
     }
     if !known {
-        // Refresh can match either direction. Verify the new debit status on
-        // the next history lookup before releasing any funds.
-        return Err("Status refreshed. Reconcile again to check outgoing history");
+        // The absolute refresh amount cannot establish direction. Re-read
+        // tagged outgoing history in this invocation before releasing funds.
+        let state = outcome(
+            Some(&status.status),
+            status.pending,
+            status.success,
+            !status.checking_id.is_empty(),
+        );
+        let (debit, _) = debit_status(&o, v)?;
+        if state == "reserved" || debit.as_deref() != Some(&status.status) {
+            return Err("No final matching debit. Keep the reservation and reconcile again");
+        }
+        return finish(key, hash, None, state);
     }
     let state = outcome(Some(&status.status), status.pending, status.success, known);
     if state == "reserved" {
@@ -700,7 +906,9 @@ fn refund(v: V) -> Res {
         return Err("Unknown tap");
     }
     let e = active(field(&hit, "parent")?)?;
-    let max = num(&e, "limit") * 1000;
+    // The core invoice creator accepts whole sats. Do not advertise a
+    // fractional maximum that cannot be issued.
+    let max = (cap(&e, "limit") / 1000) * 1000;
     if v["amount"].is_null() {
         return Ok(
             json!({"tag":"payRequest","minSendable":1000,"maxSendable":max,"metadata":metadata("Refund"),
@@ -745,12 +953,19 @@ fn submit(v: V) -> Res {
     if v["recoverOnly"] == true {
         return Ok(json!({}));
     }
-    invoice(&e, bounded(&v, "sats", num(&e, "limit"))?, None, &provider)
+    invoice(
+        &e,
+        bounded(&v, "sats", cap(&e, "limit") / 1000)?,
+        None,
+        &provider,
+    )
 }
 fn invoice(e: &V, amount: u64, hit: Option<&str>, provider: &str) -> Res {
     let key = challenge();
     let kind = if hit.is_some() { "refund" } else { "top-up" };
-    let order = json!({"id":key,"wallet":e["wallet"],"parent":e["id"],"kind":kind,"hit":hit,"provider":provider,"msat":amount*1000,"created":now(),"status":"issuing"});
+    // The invoice memo may travel beyond the wallet. Keep the receipt ID private.
+    let memo_ref = id();
+    let order = json!({"id":key,"memoRef":memo_ref,"wallet":e["wallet"],"parent":e["id"],"kind":kind,"hit":hit,"provider":provider,"msat":amount*1000,"created":now(),"status":"issuing"});
     tx(|t| {
         if !provider.is_empty() && by_provider(provider, Some(t))?.is_some() {
             return Err("Checkout already started. Refresh to recover");
@@ -761,7 +976,7 @@ fn invoice(e: &V, amount: u64, hit: Option<&str>, provider: &str) -> Res {
         source_id: key.clone(),
         amount: amount as f64,
         currency: "sat".into(),
-        memo: format!("{} · {kind}", field(e, "title")?),
+        memo: format!("{} · {kind} · {memo_ref}", field(e, "title")?),
         extra: vec![],
         description_hash: None,
         unhashed_description: hit.map(|_| {
@@ -790,6 +1005,60 @@ fn invoice(e: &V, amount: u64, hit: Option<&str>, provider: &str) -> Res {
         );
     }
     Ok(json!({"id":key,"status":"pending","pr":inv.payment_request}))
+}
+// A lost invoice result can be located by its memo. Never trust the memo
+// alone. bind_incoming checks the core-created owner/wallet/source binding.
+fn find_invoice(key: &str, v: &V) -> Res {
+    let row = get(O, key, None)?;
+    if row["status"] != "issuing" || !matches!(text(&row, "kind"), "top-up" | "refund") {
+        return Err("Not awaiting invoice recovery");
+    }
+    let memo_ref = field(&row, "memoRef")
+        .map_err(|_| "Enter the original payment hash from wallet history")?;
+    let history = h::list_payments(&h::ListPaymentsRequest {
+        wallet_id: field(&row, "wallet")?.into(),
+        limit: Some(100),
+        cursor: v["cursor"].as_str().map(Into::into),
+        from: Some(num(&row, "created").saturating_sub(1) as u32),
+        to: None,
+        direction: Some("incoming".into()),
+        tag: Some(APP.into()),
+        status: None,
+    });
+    let suffix = format!(" · {memo_ref}");
+    if let Some(item) = history.items.iter().find(|item| {
+        item.tag.as_deref() == Some(APP)
+            && item.amount_msat == num(&row, "msat") as i64
+            && item
+                .memo
+                .as_deref()
+                .is_some_and(|memo| memo.ends_with(&suffix))
+    }) {
+        bind_incoming(key, &item.payment_hash)?;
+        return receipt(json!({"id":key}));
+    }
+    if let Some(cursor) = history.next_cursor {
+        return Ok(json!({"cursor":cursor}));
+    }
+    Err("No matching invoice memo. Check wallet history for the original payment hash")
+}
+fn refresh_invoice(key: &str) -> Res {
+    let row = get(O, key, None)?;
+    if !matches!(text(&row, "status"), "pending" | "failed")
+        || !matches!(text(&row, "kind"), "top-up" | "refund")
+    {
+        return Err("Not an outstanding invoice");
+    }
+    let hash = field(&row, "hash")?;
+    let result = h::refresh_payment(&h::RefreshPaymentRequest {
+        wallet_id: field(&row, "wallet")?.into(),
+        checking_id: hash.into(),
+    });
+    if result.payment_hash != hash || result.amount_msat != num(&row, "msat") {
+        return Err("Invoice mismatch");
+    }
+    // Read the original incoming binding again after the refresh.
+    receipt(json!({"id":key}))
 }
 fn bind_incoming(key: &str, hash: &str) -> Res {
     let o = get(O, key, None)?;
@@ -843,18 +1112,17 @@ fn receipt(v: V) -> Res {
     if !matches!(text(&o, "kind"), "top-up" | "refund") {
         return Err("Invalid receipt");
     }
-    if o["status"] == "pending" {
+    if matches!(text(&o, "status"), "pending" | "failed") {
         let s = h::invoice_status(&h::InvoiceStatusRequest {
             payment_hash: field(&o, "hash")?.into(),
             source_id: key.into(),
         });
-        if s.paid
-            && !s.pending
-            && !s.failed
-            && i128::from(s.amount_msat) == i128::from(num(&o, "msat"))
-        {
+        if i128::from(s.amount_msat) != i128::from(num(&o, "msat")) {
+            return Err("Invoice amount mismatch");
+        }
+        if s.paid && !s.pending && !s.failed {
             o = mark_paid(key)?
-        } else if s.failed && !s.pending && !s.paid {
+        } else if o["status"] == "pending" && s.failed && !s.pending && !s.paid {
             o = change(O, key, |r| {
                 if r["status"] == "pending" {
                     r["status"] = json!("failed")
@@ -898,4 +1166,43 @@ fn matches(o: &V, event: &V) -> bool {
         && event["extra"]["source_id"] == o["id"]
         && num(o, "msat") > 0
         && !text(o, "hash").is_empty()
+}
+
+#[test]
+fn exact_millisatoshi_limits_and_remaining_allowance() {
+    let mut card = json!({"day":123,"spentMsat":9999});
+    limits(&mut card, &json!({"limit":"10.005","daily":"20.003"})).unwrap();
+    assert_eq!(allowance(&card, 123), 10004);
+    assert_eq!(allowance(&card, 124), 10005);
+    assert_eq!(
+        decimal_msat(&json!("1000000000.000")),
+        Ok(1_000_000_000_000)
+    );
+    assert_eq!(decimal_msat(&json!("1.1")), Ok(1100));
+    for n in [
+        json!("1.0001"),
+        json!(1.125),
+        json!("1e3"),
+        json!("1000000000.001"),
+        json!("-1"),
+        json!("1."),
+        json!("0.999"),
+    ] {
+        assert!(decimal_msat(&n).is_err());
+    }
+}
+
+#[test]
+fn private_writer_fields_do_not_reach_owner_history() {
+    let card = json!({"k0":"private","k1":"private","k2":"private","k3":"private","k4":"private",
+        "token":"private","epoch":"private","challenge":"private"});
+    assert!(!owner_view(card).to_string().contains("private"));
+    assert!(writer_format(&json!({"format":"unknown"})).is_err());
+}
+
+#[test]
+fn rejects_non_hex_aliases() {
+    assert!(bytes::<7>("+1020304050607").is_err());
+    assert!(bytes::<8>("+102030405060708").is_err());
+    assert!(bytes::<16>(&"+1".repeat(16)).is_err());
 }

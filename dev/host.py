@@ -116,13 +116,11 @@ async def run_tests(base):
         async def call(method, route, payload=None):
             result = await api.request(method, url + route, json=payload)
             if result.is_error:
-                raise RuntimeError(
-                    f"{EXT} {route}: {result.status_code} {result.text[:300]}"
-                )
+                raise RuntimeError(f"{EXT} request failed: {result.status_code}")
             return result.json()
 
         board = await call("GET", "/dashboard")
-        assert "entries" in board, board
+        assert "entries" in board
         data = dict(
             action="create",
             title="Fixture",
@@ -135,15 +133,98 @@ async def run_tests(base):
             k2="11" * 16,
             daily=50,
         )
-        entry = await call("POST", "/manage", data)
-        assert entry["active"], entry
-        assert (await api.post(url + "/manage", json=data)).status_code == 400
+        import nostr_sdk as nip
+
+        async def encrypt_import(fields):
+            request = await call("POST", "/manage", dict(action="prepare"))
+            assert set(request) == {"nonce", "publicKey"}
+            ephemeral = nip.Keys.generate()
+            ciphertext = await nip.NostrSigner.keys(ephemeral).nip44_encrypt(
+                nip.PublicKey.parse(request["publicKey"]),
+                json.dumps(dict(fields, nonce=request["nonce"])),
+            )
+            return dict(
+                action="import",
+                nonce=request["nonce"],
+                ciphertext=ciphertext,
+                sender=ephemeral.public_key().to_hex(),
+            )
+
+        encrypted = await encrypt_import(data)
+        entry = await call("POST", "/manage", encrypted)
+        assert entry["active"] and "k1" not in entry
+        assert (await api.post(url + "/manage", json=encrypted)).status_code == 400
+        assert (
+            await api.post(url + "/manage", json=await encrypt_import(data))
+        ).status_code == 400
+        invalid = dict(data, uid="+1020304050607", k1="", k2="")
+        assert (await api.post(url + "/manage", json=invalid)).status_code == 400
         generated = await call(
             "POST",
             "/manage",
             dict(data, uid="11223344556677", title="Generated", k1="", k2=""),
         )
         assert generated["active"] is False
+        from lnbits.settings import settings
+
+        # The first-install endpoint closes registration. Enable one second
+        # account in this disposable host to test cross-owner access.
+        settings.lnbits_allow_new_accounts = True
+        settings.lnbits_allowed_users = []
+        async with httpx.AsyncClient(
+            base_url=base, trust_env=False, timeout=60
+        ) as peer:
+            password = secrets.token_hex(18)
+            login = await peer.post(
+                "/api/v1/auth/register",
+                json=dict(
+                    username="other", password=password, password_repeat=password
+                ),
+            )
+            peer.headers["Authorization"] = (
+                "Bearer " + login.raise_for_status().json()["access_token"]
+            )
+            (await peer.put(endpoint + "/enable")).raise_for_status()
+            other_board = (await peer.get(url + "/dashboard")).raise_for_status().json()
+            assert not other_board["entries"] and not other_board["orders"]
+            access = await call(
+                "POST",
+                "/manage",
+                dict(action="authorize", id=generated["id"], format="uid-post"),
+            )
+            params = dict(
+                action="provision",
+                id=generated["id"],
+                format="uid-post",
+                UID=generated["uid"],
+                token=access["token"],
+            )
+            assert (await peer.post(url + "/manage", json=params)).status_code == 400
+            assert (
+                await peer.post(
+                    url + "/manage", json=dict(action="toggle", id=entry["id"])
+                )
+            ).status_code == 400
+            assert (
+                await peer.get(url + "/dashboard", params={"card": entry["id"]})
+            ).status_code == 400
+            assert (
+                await api.post(url + "/manage", json=dict(params, uid=generated["uid"]))
+            ).status_code == 400
+            assert (
+                await api.post(url + "/manage", json=dict(params, format="other"))
+            ).status_code == 400
+            assert (
+                await api.post(url + "/manage", json=dict(params, UID="00000000000000"))
+            ).status_code == 400
+            writer = await call("POST", "/manage", params)
+            assert writer["PROTOCOL_NAME"] == "NEW_BOLT_CARD_RESPONSE"
+            assert writer["PROTOCOL_VERSION"] == "1"
+            assert writer["LNURLW"] == writer["LNURLW_BASE"]
+            assert writer["LNURLW"].startswith("LNURLW://")
+            assert writer["K1"] == writer["K3"] and writer["K2"] == writer["K4"]
+            assert (await api.post(url + "/manage", json=params)).status_code == 400
+
         for wipe in [False, True]:
             access = await call(
                 "POST",
@@ -169,6 +250,11 @@ async def run_tests(base):
             ]:
                 assert (await api.post(url + "/manage", json=bad)).status_code == 400
             payload = await call("POST", "/manage", params)
+            assert payload["protocol_name"] == "new_bolt_card_response"
+            assert payload["lnurlw_base"].startswith("lnurlw://")
+            assert all(
+                payload[k] == writer[k.upper()] for k in ("k0", "k1", "k2", "k3", "k4")
+            )
             assert all(len(payload[k]) == 32 for k in ["k0", "k1", "k2"])
             assert len({payload["k0"], payload["k1"], payload["k2"]}) == 3
             assert (payload.get("action") == "wipe") == wipe
@@ -196,6 +282,15 @@ async def run_tests(base):
             "provision", wipe=True, uid=generated["uid"], token=retry["token"]
         )
         assert recovered == payload
+        uid_auth = await change_card("authorize", wipe=True, format="uid-post")
+        uid_wipe = await change_card(
+            "provision",
+            wipe=True,
+            format="uid-post",
+            UID=generated["uid"],
+            token=uid_auth["token"],
+        )
+        assert uid_wipe["action"] == "wipe"
         rotation = await change_card("rotate")
         assert (
             rotation["unprovisioned"]
@@ -218,9 +313,7 @@ async def run_tests(base):
 
         path = "/view/" + entry["id"]
         shown = await call("GET", path)
-        assert (
-            "wallet" not in shown and "secret" not in shown and ("k1" not in shown)
-        ), shown
+        assert "wallet" not in shown and "secret" not in shown and ("k1" not in shown)
         scan = (
             "/scan/"
             + entry["id"]
@@ -267,12 +360,12 @@ async def run_tests(base):
                 .json()
             )
             params = {"k1": claim["k1"], "pr": bill["bolt11"]}
-            redemption = (
-                (await buyer.get(claim["callback"], params=params))
-                .raise_for_status()
-                .json()
+            concurrent = await asyncio.gather(
+                *(buyer.get(claim["callback"], params=params) for _ in range(2))
             )
-            assert redemption["status"] == "OK", redemption
+            assert sorted(
+                r.raise_for_status().json()["status"] for r in concurrent
+            ) == ["ERROR", "OK"]
             duplicate = (
                 (await buyer.get(claim["callback"], params=params))
                 .raise_for_status()
@@ -287,7 +380,6 @@ async def run_tests(base):
         from types import SimpleNamespace
         from Cryptodome.Cipher import AES
         from Cryptodome.Hash import CMAC
-        from unittest.mock import patch
 
         def simulated_scan(counter):
             def cmac(key, message):
@@ -396,9 +488,28 @@ async def run_tests(base):
             )
             assert res.json()["status"] == "ERROR"
         identifier = urlsplit(lost["callback"]).path.split("/")[-1]
-        assert (await call("POST", "/manage", dict(action="reconcile", id=identifier)))[
-            "status"
-        ] == "claimed"
+        # Lose the checking ID and lag the initial outgoing history snapshot.
+        # Release only after a refresh and a second matching, final debit.
+        from lnbits.core.crud.payments import get_payments_paginated
+
+        debit_reads = []
+
+        async def lag_first_read(**kwargs):
+            page = await get_payments_paginated(**kwargs)
+            if kwargs.get("outgoing") and kwargs["wallet_id"] == wallet["id"]:
+                for item in page.data:
+                    if item.payment_hash == paid.payment_hash:
+                        if not debit_reads:
+                            item.status = "pending"
+                        debit_reads.append(item.status)
+            return page
+
+        with patch("lnbits.core.crud.payments.get_payments_paginated", lag_first_read):
+            reconciled = await call(
+                "POST", "/manage", dict(action="reconcile", id=identifier)
+            )
+        assert reconciled["status"] == "claimed"
+        assert debit_reads == ["pending", "success"]
 
         # A matching incoming payment in the card wallet is never a payout.
         unknown = await call("GET", simulated_scan(last + 5))
@@ -434,6 +545,65 @@ async def run_tests(base):
         )
         assert (await call("GET", simulated_scan(last + 6)))["maxWithdrawable"] == 18000
         print("Verified disabled tap, definite failure, pending and recovered payout")
+        assert (await call("GET", simulated_scan(last + 4)))["status"] == "ERROR"
+
+        # Create a signed fractional invoice directly on this isolated FakeWallet.
+        # The core invoice-creation API otherwise converts sat amounts to whole sats.
+        from lnbits.core.crud.wallets import get_wallet
+        from lnbits.wallets import get_funding_source
+        from lnbits.wallets.fake import FakeWallet
+        from decimal import Decimal
+        from lnbits.bolt11 import decode
+
+        funding = get_funding_source()
+        assert isinstance(funding, FakeWallet)
+        await call(
+            "POST",
+            "/manage",
+            dict(
+                action="edit",
+                id=entry["id"],
+                title="Fixture",
+                limit="20.125",
+                daily="34.001",
+            ),
+        )
+        fractional = await call("GET", simulated_scan(last + 7))
+        assert fractional["maxWithdrawable"] == 2001
+
+        async def bill_msat(msat):
+            bill = await funding.create_invoice(
+                Decimal(msat) / 1000, memo="Fractional fixture"
+            )
+            assert bill.ok and decode(bill.payment_request).amount_msat == msat
+            return bill.payment_request
+
+        before = (await get_wallet(wallet["id"])).balance_msat
+        excessive = await bill_msat(2002)
+        assert (
+            await api.get(
+                fractional["callback"], params=dict(k1=fractional["k1"], pr=excessive)
+            )
+        ).json()["status"] == "ERROR"
+        assert (await get_wallet(wallet["id"])).balance_msat == before
+        exact = await bill_msat(2001)
+        result = await api.get(
+            fractional["callback"], params=dict(k1=fractional["k1"], pr=exact)
+        )
+        assert result.json()["status"] == "OK"
+        assert before - (await get_wallet(wallet["id"])).balance_msat == 2001
+        assert (await call("GET", simulated_scan(last + 8)))["status"] == "ERROR"
+        filtered = await call(
+            "GET", "/dashboard?card=" + entry["id"] + "&wallet=" + wallet["id"]
+        )
+        card = next(e for e in filtered["entries"] if e["id"] == entry["id"])
+        assert card["remainingMsat"] == 0 and card["todayMsat"] == 34001
+        assert all(o["parent"] == entry["id"] for o in filtered["orders"])
+        assert any(
+            o["status"] == "claimed" and o["claimedMsat"] == 2001
+            for o in filtered["orders"]
+        )
+        print("Verified strict daily budget and exact fractional FakeWallet payout")
         path = urlsplit(claim["payLink"]).path
         refund = (await api.get(path)).raise_for_status().json()
         assert refund["tag"] == "payRequest"
@@ -499,6 +669,18 @@ async def run_tests(base):
         assert waiting["status"] == "issuing" and not waiting["pr"]
         assert len(interrupted_invoices) == 1
         original_invoice = interrupted_invoices[0]
+        with patch(
+            "lnbits.core.services.payments.create_payment_request", interrupt_invoice
+        ):
+            request2 = dict(attempt="23" * 16, sats=2)
+            assert (await api.post(url + checkout, json=request2)).is_error
+        waiting2 = await call("POST", checkout, request2)
+        found = await call("POST", "/manage", dict(action="find", id=waiting2["id"]))
+        assert found["status"] == "pending" and not found["pr"]
+        refreshed = await call(
+            "POST", "/manage", dict(action="refresh", id=waiting2["id"])
+        )
+        assert refreshed["status"] in ("pending", "failed")
         recover = dict(action="recover", id=waiting["id"])
         wrong = await api.post(
             url + "/manage", json=dict(recover, hash=other.payment_hash)

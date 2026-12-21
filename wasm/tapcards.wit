@@ -73,7 +73,16 @@ interface utils-lightning {
   record decoded { valid: bool, payment-hash: option<string>, amount-msat: option<u64>, expiry: option<u64>, expires-at: option<u64>, memo: option<string> }
   decode-invoice: func(request: invoice) -> decoded;
 }
+interface nostr {
+  record keys { private-key: string, public-key: string }
+  record decrypt-input { private-key: string, public-key: string, ciphertext: string }
+  record plain { plaintext: string }
+  generate-keypair: func() -> keys;
+  nip44-decrypt: func(request: decrypt-input) -> plain;
+}
+
 world tapcards {
+  import nostr;
   import host;
   import utils-lightning;
   export manage: func(input: string) -> string;
