@@ -15,7 +15,10 @@ const page = ref({}),
   error = ref(''),
   result = ref(null)
 const view = ref('loading'),
-  offset = ref(0)
+  offset = ref(0),
+  walletFilter = ref(''),
+  cardFilter = ref(''),
+  typeFilter = ref('')
 let key, timer, sessionKey, attempt
 const url = (id) => origin + '/ext/' + app + '/p/' + id
 const card = (...children) => h('section', children)
@@ -74,8 +77,12 @@ function form(spec, submit, handler, initial = {}) {
         value: initial[name] ?? fallback,
       }
       if (kind === 'number') props.min = name === 'counter' ? 0 : 1
+      if (['limit', 'daily'].includes(name)) {
+        props.step = '0.001'
+        props.max = 1000000000
+      }
       if (name === 'counter') props.max = 0xffffff
-      if (name === 'sats') props.max = page.value.limit
+      if (name === 'sats') props.max = Math.floor(Number(page.value.limit))
       const input = options
         ? h(
             'select',
@@ -103,7 +110,10 @@ function form(spec, submit, handler, initial = {}) {
           if (!field.reportValidity()) return
           if (field.name)
             values[field.name] =
-              field.type === 'number' ? field.valueAsNumber : field.value
+              field.type === 'number' &&
+              !['limit', 'daily'].includes(field.name)
+                ? field.valueAsNumber
+                : field.value
         }
         run(async () => {
           try {
@@ -119,21 +129,52 @@ function form(spec, submit, handler, initial = {}) {
   )
 }
 async function reload() {
-  page.value = await call('/dashboard?offset=' + offset.value)
+  page.value = await call(
+    '/dashboard?offset=' +
+      offset.value +
+      (walletFilter.value
+        ? '&wallet=' + encodeURIComponent(walletFilter.value)
+        : '') +
+      (cardFilter.value ? '&card=' + encodeURIComponent(cardFilter.value) : ''),
+  )
 }
 async function action(data) {
   result.value = null
+  if (data.k0 || data.k1 || data.k2) {
+    const { nonce, publicKey } = await call('/manage', 'POST', {
+      action: 'prepare',
+    })
+    const sender = NostrTools.generateSecretKey()
+    try {
+      const shared = NostrTools.nip44.getConversationKey(sender, publicKey)
+      try {
+        data = {
+          action: 'import',
+          nonce,
+          sender: NostrTools.getPublicKey(sender),
+          ciphertext: NostrTools.nip44.encrypt(
+            JSON.stringify({ ...data, nonce }),
+            shared,
+          ),
+        }
+      } finally {
+        shared.fill(0)
+      }
+    } finally {
+      sender.fill(0)
+    }
+  }
   await call('/manage', 'POST', data)
   await reload()
 }
-async function reconcile(id) {
+async function reconcile(id, operation = 'reconcile') {
   const seen = new Set()
   let cursor
   do {
     if (seen.has(cursor)) throw new Error('Payment history did not advance.')
     seen.add(cursor)
     const response = await call('/manage', 'POST', {
-      action: 'reconcile',
+      action: operation,
       id,
       cursor,
     })
@@ -143,21 +184,28 @@ async function reconcile(id) {
 }
 
 let clearKeys
-async function program(e, wipe) {
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) result.value = null
+  })
+}
+async function program(e, wipe, format = 'standard') {
   result.value = null
   const { token } = await call('/manage', 'POST', {
     action: 'authorize',
+    format,
     id: e.id,
     wipe,
   })
   const payload = await call('/manage', 'POST', {
     action: 'provision',
     id: e.id,
-    uid: e.uid,
+    format,
+    [format === 'uid-post' ? 'UID' : 'uid']: e.uid,
     wipe,
     token,
   })
-  result.value = { payload }
+  if (!document.hidden) result.value = { payload }
   clearTimeout(clearKeys)
   clearKeys = setTimeout(() => {
     result.value = null
@@ -170,28 +218,47 @@ function entry(e) {
   return card(
     h('h2', e.title),
     note(e.description),
+    note(
+      'Wallet · ' +
+        (page.value.wallets.find((w) => w.id === e.wallet)?.name || e.wallet),
+    ),
+    button('View transactions', () => {
+      result.value = null
+      cardFilter.value = e.id
+      offset.value = 0
+      return reload()
+    }),
     note('UID · ' + e.uid + ' · counter ' + e.counter),
     note(e.retired ? 'Retired' : e.active ? 'Active' : 'Paused'),
     !e.retired && [
       note(e.limit + ' sats per tap · ' + e.daily + ' sats per UTC day'),
+      note('Used or reserved today · ' + (e.todayMsat || 0) / 1000 + ' sats'),
+      note('Remaining today · ' + (e.remainingMsat || 0) / 1000 + ' sats'),
       !e.unprovisioned &&
         !e.wipePending &&
         button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
       !e.active && [
         !e.wipePending &&
+          e.writerReady !== false &&
           h('details', [
             h('summary', 'Provision test card'),
             note(
               'Shows private key data for 60 seconds. Keep this screen private. Resume only after the test reader confirms programming.',
             ),
             button('Show provisioning data', () => program(e, false)),
+            button('Show UID POST data', () => program(e, false, 'uid-post')),
           ]),
         h('details', { open: e.wipePending }, [
           h('summary', 'Wipe or retire card'),
           note(
             'Keep this screen private. Wipe data stays visible for 60 seconds. Once you request a wipe, the card stays paused until you retire it or generate fresh keys.',
           ),
-          button('Show wipe data', () => program(e, true)),
+          e.writerReady !== false &&
+            button('Show wipe data', () => program(e, true)),
+          e.writerReady !== false &&
+            button('Show UID POST wipe data', () =>
+              program(e, true, 'uid-post'),
+            ),
           e.wipePending
             ? [
                 note(
@@ -221,6 +288,9 @@ function entry(e) {
       ]),
       h('details', [
         h('summary', 'Spending permission'),
+        note(
+          'The wallet grant is in whole sats. The card limit remains exact in millisatoshis. Choose any higher grant explicitly.',
+        ),
         form(
           'maxAmount:number:10',
           'Authorize background spending',
@@ -235,7 +305,7 @@ function entry(e) {
             })
             if (!permission.approved) throw new Error('Permission declined')
           },
-          { maxAmount: e.limit },
+          { maxAmount: Math.floor(Number(e.limit)) },
         ),
       ]),
       e.active &&
@@ -254,7 +324,19 @@ function record(o) {
     note(o.id),
     note(new Date(o.created * 1000).toLocaleString()),
     note('Card · ' + o.parent),
-    o.counter && note('Counter · ' + o.counter),
+    o.counter &&
+      note(
+        'Counter · ' +
+          (o.previousCounter != null ? o.previousCounter + ' → ' : '') +
+          o.counter,
+      ),
+    o.available != null &&
+      note('Available at tap · ' + o.available / 1000 + ' sats'),
+    o.updated &&
+      note('Updated · ' + new Date(o.updated * 1000).toLocaleString()),
+    o.settled &&
+      note('Settled · ' + new Date(o.settled * 1000).toLocaleString()),
+    o.hash && note('Incoming hash · ' + o.hash),
     amount > 0 && note(amount + ' sats'),
     o.hit && note('Refund for tap · ' + o.hit),
     o.outgoing && note('Payment hash · ' + o.outgoing),
@@ -262,6 +344,7 @@ function record(o) {
       note(
         'Invoice creation was interrupted. Enter the matching incoming payment hash from this wallet.',
       ),
+      button('Find original invoice', () => reconcile(o.id, 'find')),
       form('hash', 'Recover invoice', (data) =>
         action({ action: 'recover', id: o.id, ...data }),
       ),
@@ -270,11 +353,9 @@ function record(o) {
       note('Payment outcome unknown. Do not retry.'),
       button('Reconcile', () => reconcile(o.id)),
     ],
-    o.status === 'pending' &&
-      button('Check receipt', async () => {
-        await call('/receipt/' + o.id)
-        await reload()
-      }),
+    o.kind !== 'withdrawal' &&
+      ['pending', 'failed'].includes(o.status) &&
+      button('Check receipt', () => action({ action: 'refresh', id: o.id })),
   )
 }
 function exportCsv(name, columns, rows) {
@@ -302,6 +383,7 @@ function exportsForPage(entries, orders) {
         o.claimedMsat ?? o.msat ?? '',
         o.hit ?? '',
         o.counter ?? '',
+        o.outgoing ?? o.hash ?? '',
       ])
   const columns = [
     'ID',
@@ -311,6 +393,7 @@ function exportsForPage(entries, orders) {
     'Amount (msat)',
     'Original tap',
     'Counter',
+    'Payment hash',
   ]
   return h('details', [
     h('summary', 'Export this page as CSV'),
@@ -340,7 +423,38 @@ function exportsForPage(entries, orders) {
 }
 function owner() {
   const { entries, orders } = page.value
+  const visible = orders.filter(
+    (o) =>
+      !typeFilter.value ||
+      (typeFilter.value === 'unresolved'
+        ? ['issuing', 'pending', 'reserved'].includes(o.status)
+        : o.kind === typeFilter.value),
+  )
   return [
+    h('label', [
+      'Wallet filter',
+      h(
+        'select',
+        {
+          value: walletFilter.value,
+          disabled: busy.value,
+          onChange: (event) =>
+            run(async () => {
+              walletFilter.value = event.target.value
+              cardFilter.value = ''
+              offset.value = 0
+              result.value = null
+              await reload()
+            }),
+        },
+        [
+          h('option', { value: '' }, 'All wallets'),
+          ...page.value.wallets.map((w) =>
+            h('option', { value: w.id }, w.name),
+          ),
+        ],
+      ),
+    ]),
     button('Refresh', () => {
       result.value = null
       return reload()
@@ -355,7 +469,7 @@ function owner() {
         offset.value += 100
         return reload()
       }),
-    exportsForPage(entries, orders),
+    exportsForPage(entries, visible),
     result.value?.payload &&
       card(
         h('h2', 'Private test programmer data'),
@@ -376,7 +490,42 @@ function owner() {
         ),
         ...entries.map(entry),
       ]),
-      h('div', [h('h2', 'Transaction history'), ...orders.map(record)]),
+      h('div', [
+        h('h2', 'Transaction history'),
+        cardFilter.value && [
+          note(
+            'Card · ' +
+              (entries.find((e) => e.id === cardFilter.value)?.title ||
+                cardFilter.value),
+          ),
+          button('All cards', () => {
+            cardFilter.value = ''
+            offset.value = 0
+            return reload()
+          }),
+        ],
+        h('label', [
+          'Filter this page',
+          h(
+            'select',
+            {
+              value: typeFilter.value,
+              onChange: (event) => {
+                typeFilter.value = event.target.value
+              },
+            },
+            [
+              ['', 'All transactions'],
+              ['withdrawal', 'Withdrawals'],
+              ['top-up', 'Top-ups'],
+              ['refund', 'Refunds'],
+              ['unresolved', 'Needs review'],
+            ].map(([value, label]) => h('option', { value }, label)),
+          ),
+        ]),
+        !visible.length && note('No matching transactions on this page.'),
+        ...visible.map(record),
+      ]),
     ]),
   ]
 }
@@ -439,7 +588,7 @@ function customerPage() {
         'Add sats to the linked Lightning wallet. Spending limits stay in place.',
       ),
       form('sats:number:10', 'Create invoice', order, {
-        sats: Math.min(10, p.limit),
+        sats: Math.min(10, Math.floor(Number(p.limit))),
       }),
     ),
   ]
